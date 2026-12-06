@@ -3,6 +3,8 @@ package com.alex.android_telemetry.telemetry.delivery
 import android.util.Log
 import com.alex.android_telemetry.telemetry.delivery.api.DeliveryRoute
 import com.alex.android_telemetry.telemetry.trips.finish.FinishRetryGateway
+import com.alex.android_telemetry.telemetry.trips.finish.TripFinishReportBus
+import com.alex.android_telemetry.telemetry.trips.api.TripReportDto
 import com.alex.android_telemetry.telemetry.trips.storage.PendingTripFinishGateway
 
 interface DeliveryFinishRetryStatsStore {
@@ -18,10 +20,11 @@ class DeliveryFinishRetryHook(
     private val pendingStore: PendingTripFinishGateway,
     private val statsStore: DeliveryFinishRetryStatsStore,
     private val retryScheduler: FinishRetryGateway,
+    private val finishImmediately: suspend (sessionId: String) -> TripReportDto?,
 ) {
     private val scheduledSessions = mutableSetOf<String>()
 
-    fun onBatchDelivered(
+    suspend fun onBatchDelivered(
         sessionId: String,
         route: DeliveryRoute,
     ) {
@@ -54,9 +57,32 @@ class DeliveryFinishRetryHook(
 
         Log.d(
             "TelemetryTrip",
-            "DeliveryFinishRetryHook.onBatchDelivered(): first delivered batch with pending finish sessionId=$sessionId -> schedule retry"
+            "DeliveryFinishRetryHook.onBatchDelivered(): first delivered batch with pending finish sessionId=$sessionId -> send finish now"
         )
 
-        retryScheduler.scheduleImmediate()
+        val report = runCatching {
+            finishImmediately(sessionId)
+        }.onFailure {
+            Log.e(
+                "TelemetryTrip",
+                "DeliveryFinishRetryHook.onBatchDelivered(): immediate finish failed sessionId=$sessionId -> schedule retry error=${it.message}",
+                it
+            )
+            retryScheduler.scheduleImmediate()
+        }.getOrNull()
+
+        if (report != null) {
+            Log.d(
+                "TelemetryTrip",
+                "DeliveryFinishRetryHook.onBatchDelivered(): immediate finish success sessionId=$sessionId reportSessionId=${report.sessionId} -> emit UI report"
+            )
+            TripFinishReportBus.emit(report)
+        } else {
+            Log.w(
+                "TelemetryTrip",
+                "DeliveryFinishRetryHook.onBatchDelivered(): immediate finish produced no report sessionId=$sessionId -> schedule retry"
+            )
+            retryScheduler.scheduleImmediate()
+        }
     }
 }

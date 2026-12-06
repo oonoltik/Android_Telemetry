@@ -10,6 +10,7 @@ import com.alex.android_telemetry.sensors.platform.AndroidActivityRecognitionSou
 import com.alex.android_telemetry.sensors.platform.AndroidAltimeterSource
 import com.alex.android_telemetry.sensors.platform.AndroidDeviceStateSource
 import com.alex.android_telemetry.sensors.platform.AndroidGyroscopeSource
+import com.alex.android_telemetry.sensors.platform.GyroBridgeGyroscopeSource
 import com.alex.android_telemetry.sensors.platform.AndroidHeadingSource
 import com.alex.android_telemetry.sensors.platform.AndroidLocationSource
 import com.alex.android_telemetry.sensors.platform.AndroidNetworkStateSource
@@ -29,6 +30,7 @@ import com.alex.android_telemetry.telemetry.batching.TelemetryBatchBuilder
 import com.alex.android_telemetry.telemetry.batching.TelemetryFrameAssembler
 import com.alex.android_telemetry.telemetry.daymonitoring.ActivityRecognitionTripGate
 import com.alex.android_telemetry.telemetry.daymonitoring.DayMonitoringManager
+import com.alex.android_telemetry.telemetry.daymonitoring.ChipseeModeStore
 import com.alex.android_telemetry.telemetry.daymonitoring.DayMonitoringStateStore
 import com.alex.android_telemetry.telemetry.delivery.TelemetryBackendConfig
 import com.alex.android_telemetry.telemetry.delivery.TelemetryDeliveryGraph
@@ -43,6 +45,7 @@ import com.alex.android_telemetry.telemetry.driver.api.OkHttpDriverApi
 import com.alex.android_telemetry.telemetry.ingest.facade.RoomTelemetryBatchEnqueuer
 import com.alex.android_telemetry.telemetry.ingest.mapper.TelemetryBatchDtoMapper
 import com.alex.android_telemetry.telemetry.ingest.repository.TelemetryOutboxRepository
+import com.alex.android_telemetry.telemetry.recovery.PowerLossTripJournal
 import com.alex.android_telemetry.telemetry.runtime.PersistentTripRuntimeStateStore
 import com.alex.android_telemetry.telemetry.runtime.StaticThresholdResolver
 import com.alex.android_telemetry.telemetry.runtime.TelemetryFacade
@@ -50,12 +53,12 @@ import com.alex.android_telemetry.telemetry.runtime.TelemetryOrchestrator
 import com.alex.android_telemetry.telemetry.service.TelemetryServiceStarter
 import com.alex.android_telemetry.telemetry.domain.FinishReason
 import com.alex.android_telemetry.telemetry.domain.TransportMode
-import com.google.android.gms.location.LocationServices
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import com.alex.android_telemetry.telemetry.trips.api.TripApi
+import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryDrainPriorityStore
 import com.alex.android_telemetry.core.recovery.RecoveryUxStore
 import com.alex.android_telemetry.telemetry.glass.GlassGameApi
 
@@ -72,6 +75,9 @@ class TelemetryAppGraph private constructor(
     val dayMonitoringManager: DayMonitoringManager,
     val recoveryUxStore: RecoveryUxStore,
     val glassGameApi: GlassGameApi,
+    val undeliveredBatchCountProvider: suspend (String) -> Int,
+    val deliveredBatchCountProvider: (String) -> Int,
+    val onTripDeliveryCaughtUp: suspend (String) -> Unit,
 ) {
     companion object {
         @Volatile
@@ -98,6 +104,11 @@ class TelemetryAppGraph private constructor(
                 encodeDefaults = false
                 explicitNulls = false
             }
+
+            val tripDeliveryDrainPriorityStore = TripDeliveryDrainPriorityStore(
+                context = context,
+                json = appJson,
+            )
 
             val okHttpClient = OkHttpClient()
 
@@ -181,6 +192,12 @@ class TelemetryAppGraph private constructor(
             val activityRecognitionSource = AndroidActivityRecognitionSource(
                 context = context,
             )
+            // Standby recognizer is not stopped when a trip stops its own sensors.
+            val standbyMotionSource = if (BuildConfig.USES_GMS_ACTIVITY_RECOGNITION) {
+                activityRecognitionSource
+            } else {
+                AndroidActivityRecognitionSource(context = context)
+            }
 
             val pedometerSource = AndroidPedometerSource(
                 sensorManager = sensorManager,
@@ -200,12 +217,30 @@ class TelemetryAppGraph private constructor(
                 PersistentLegacyBatchSequenceStore(context)
 
             val runtimeStateStore = PersistentTripRuntimeStateStore(context)
+            val powerLossTripJournal = PowerLossTripJournal(context)
 
             val tripDeliveryStatsStore =
                 com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryStatsStore(
                     context = context,
                     json = appJson,
                 )
+
+            val standardGyroscopeSource = AndroidGyroscopeSource(
+                sensorManager = sensorManager,
+                timestampConverter = timestampConverter,
+            )
+            // Smartphone uses the original Android API. Only OEM AOSP falls back to gyrobridge.
+            val selectedGyroscopeSource = if (BuildConfig.USES_GMS_ACTIVITY_RECOGNITION) {
+                standardGyroscopeSource
+            } else {
+                GyroBridgeGyroscopeSource(
+                    standard = standardGyroscopeSource,
+                    hasHardwareGyro = sensorManager.getDefaultSensor(
+                        android.hardware.Sensor.TYPE_GYROSCOPE
+                    ) != null,
+                    context = context,
+                )
+            }
 
             val orchestrator = TelemetryOrchestrator(
                 scope = applicationScope,
@@ -217,12 +252,9 @@ class TelemetryAppGraph private constructor(
                     sensorManager = sensorManager,
                     timestampConverter = timestampConverter,
                 ),
-                gyroscopeSource = AndroidGyroscopeSource(
-                    sensorManager = sensorManager,
-                    timestampConverter = timestampConverter,
-                ),
+                gyroscopeSource = selectedGyroscopeSource,
                 locationSource = AndroidLocationSource(
-                    fusedLocationClient = LocationServices.getFusedLocationProviderClient(context),
+                    context = context,
                 ),
                 headingSource = AndroidHeadingSource(
                     sensorManager = sensorManager,
@@ -246,7 +278,8 @@ class TelemetryAppGraph private constructor(
                 batchBuilder = TelemetryBatchBuilder(
                     flushPolicy = BatchFlushPolicy(
                         maxWindowMs = 15_000,
-                        maxFrames = 50,
+                        // One canonical frame stream, max 50 Hz, 15-second window.
+                        maxFrames = 750,
                     ),
                     batchSequenceStore = batchSequenceStore,
                     batchIdGenerator = BatchIdGenerator(),
@@ -256,6 +289,11 @@ class TelemetryAppGraph private constructor(
                 outboxRepository = repository,
                 tripDeliveryStatsStore = tripDeliveryStatsStore,
                 runtimeStateStore = runtimeStateStore,
+                powerLossTripJournal = powerLossTripJournal,
+                shouldAutoFinishManualTrip = {
+                    BuildConfig.USES_GMS_ACTIVITY_RECOGNITION ||
+                        !com.alex.android_telemetry.telemetry.daymonitoring.ChipseeModeStore(context).isBenchMode()
+                },
             )
 
             val facade = TelemetryFacade(orchestrator)
@@ -266,9 +304,10 @@ class TelemetryAppGraph private constructor(
 
             val dayMonitoringManager = DayMonitoringManager(
                 scope = applicationScope,
-                activityRecognitionSource = activityRecognitionSource,
+                activityRecognitionSource = standbyMotionSource,
                 telemetryFacade = facade,
                 stateStore = dayMonitoringStateStore,
+                modeStore = ChipseeModeStore(context),
                 tripGate = ActivityRecognitionTripGate(
                     automotiveStartThresholdSec = 10L,
                     nonAutomotiveStopThresholdSec = 80L,
@@ -300,6 +339,16 @@ class TelemetryAppGraph private constructor(
                 dayMonitoringManager = dayMonitoringManager,
                 recoveryUxStore = recoveryUxStore,
                 glassGameApi = glassGameApi,
+                undeliveredBatchCountProvider = { sessionId ->
+                    repository.countUndeliveredForSession(sessionId)
+                },
+                deliveredBatchCountProvider = { sessionId ->
+                    tripDeliveryStatsStore.getDeliveredBatches(sessionId)
+                },
+                onTripDeliveryCaughtUp = { sessionId ->
+                    tripDeliveryDrainPriorityStore.remove(sessionId)
+                    scheduler.scheduleImmediate()
+                },
             )
         }
     }

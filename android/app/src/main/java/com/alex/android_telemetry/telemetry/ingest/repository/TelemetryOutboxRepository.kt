@@ -83,34 +83,49 @@ class TelemetryOutboxRepository(
     suspend fun claimNextForDelivery(
         limit: Int,
         prioritySessionIds: Set<String> = emptySet(),
+        pauseNormalQueueOnPriorityMiss: Boolean = false,
     ): List<TelemetryOutboxEntity> {
         if (limit <= 0) return emptyList()
 
         val now = Clock.System.now().toEpochMilliseconds()
+        val normalizedPrioritySessionIds = prioritySessionIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
 
-        val candidates = if (prioritySessionIds.isEmpty()) {
+        val candidates = if (normalizedPrioritySessionIds.isEmpty()) {
             dao.findCandidatesForDelivery(
                 nowEpochMs = now,
                 limit = limit,
             )
         } else {
             val priority = dao.findPriorityCandidatesForDelivery(
-                sessionIds = prioritySessionIds.toList(),
+                sessionIds = normalizedPrioritySessionIds.toList(),
                 nowEpochMs = now,
                 limit = limit,
             )
 
-            val remaining = limit - priority.size
-
-            if (remaining > 0) {
-                val normal = dao.findNonPriorityCandidatesForDelivery(
-                    excludedSessionIds = prioritySessionIds.toList(),
-                    nowEpochMs = now,
-                    limit = remaining,
+            if (priority.isNotEmpty()) {
+                Log.d(
+                    "TelemetryDelivery",
+                    "claimNextForDelivery(): strict priority hit sessions=$normalizedPrioritySessionIds priorityCandidates=${priority.size}"
                 )
-                priority + normal
-            } else {
                 priority
+            } else if (pauseNormalQueueOnPriorityMiss) {
+                Log.d(
+                    "TelemetryDelivery",
+                    "claimNextForDelivery(): strict blocking priority miss sessions=$normalizedPrioritySessionIds -> normal queue paused"
+                )
+                emptyList()
+            } else {
+                Log.d(
+                    "TelemetryDelivery",
+                    "claimNextForDelivery(): strict priority miss sessions=$normalizedPrioritySessionIds, falling back to normal queue"
+                )
+                dao.findCandidatesForDelivery(
+                    nowEpochMs = now,
+                    limit = limit,
+                )
             }
         }
 
@@ -119,11 +134,18 @@ class TelemetryOutboxRepository(
             return emptyList()
         }
 
-        val orderedCandidates = prioritizeCrashEvents(candidates)
+        val orderedCandidates = if (normalizedPrioritySessionIds.isEmpty()) {
+            prioritizeCrashEvents(candidates)
+        } else {
+            candidates
+        }
 
         val ids = orderedCandidates.map { it.id }
         val crashPriorityCount = orderedCandidates.count {
             it.batchId.startsWith("crash_event_")
+        }
+        val priorityCandidateCount = orderedCandidates.count {
+            it.sessionId in normalizedPrioritySessionIds
         }
 
         val updated = dao.markInFlight(
@@ -133,7 +155,7 @@ class TelemetryOutboxRepository(
 
         Log.d(
             "TelemetryDelivery",
-            "claimNextForDelivery(): prioritySessions=$prioritySessionIds candidates=${orderedCandidates.size} crashPriority=$crashPriorityCount"
+            "claimNextForDelivery(): prioritySessions=$normalizedPrioritySessionIds candidates=${orderedCandidates.size} priorityCandidates=$priorityCandidateCount crashPriority=$crashPriorityCount"
         )
         Log.d(
             "TelemetryDelivery",

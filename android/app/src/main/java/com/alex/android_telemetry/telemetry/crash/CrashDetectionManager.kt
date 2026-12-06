@@ -24,10 +24,10 @@ class CrashDetectionManager(
     private val sensor =
         linearAccelerationSensor ?: accelerometerSensor
 
-    private val crashThresholdG: Double = 1.2
+    private val crashThresholdG: Double = 4.0
 
     private val localCooldownMs: Long =
-        2_000L
+        20_000L
 
     private var lastCrashAtMs: Long = 0L
 

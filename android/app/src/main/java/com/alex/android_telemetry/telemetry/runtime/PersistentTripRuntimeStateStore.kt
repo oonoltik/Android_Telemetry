@@ -60,7 +60,8 @@ class PersistentTripRuntimeStateStore(
     }
 
     override suspend fun clear() {
-        prefs.edit().clear().apply()
+        // Finish/journal cleanup must not outrun an asynchronous preference write.
+        check(prefs.edit().clear().commit()) { "Trip runtime state clear was not persisted" }
     }
 
     private fun parseInstant(value: String): Instant? =

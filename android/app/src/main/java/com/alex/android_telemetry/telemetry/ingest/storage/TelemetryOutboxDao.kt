@@ -216,12 +216,8 @@ interface TelemetryOutboxDao {
         status = :pendingStatus
         OR (status = :retryWaitStatus AND next_retry_at_epoch_ms <= :nowEpochMs)
     )
-      AND (
-    session_id IN (:sessionIds)
-    OR batch_id LIKE 'crash_event_%'
-)
+      AND session_id IN (:sessionIds)
     ORDER BY
-    CASE WHEN batch_id LIKE 'crash_event_%' THEN 0 ELSE 1 END,
     batch_seq ASC,
     created_at_epoch_ms ASC
     LIMIT :limit

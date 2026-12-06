@@ -17,6 +17,22 @@ class TelemetryAuthApi(
     private val client: OkHttpClient,
     private val json: Json,
 ) {
+
+    // Challenge IDs belong to the backend that issued them; never forward an EU challenge to RU.
+    suspend fun registerWithRegionalChallenge(
+        buildRequest: (AuthChallengeResponseDto) -> AuthRegisterRequestDto,
+    ): AuthRegisterResponseDto = withContext(Dispatchers.IO) {
+        try {
+            val challenge = requestChallengeOnce(euBaseUrl)
+            registerOnce(euBaseUrl, buildRequest(challenge))
+        } catch (t: Throwable) {
+            if (!isRetryable(t)) throw t
+            Log.w("TelemetryDelivery", "auth/EU transaction failed, retry RU with fresh challenge: " + t.javaClass.simpleName)
+            val ruChallenge = requestChallengeOnce(ruBaseUrl)
+            registerOnce(ruBaseUrl, buildRequest(ruChallenge))
+        }
+    }
+
     suspend fun requestChallenge(): AuthChallengeResponseDto = withContext(Dispatchers.IO) {
         try {
             requestChallengeOnce(euBaseUrl)

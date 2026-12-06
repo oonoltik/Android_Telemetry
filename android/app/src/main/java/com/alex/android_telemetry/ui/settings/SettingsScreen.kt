@@ -53,6 +53,9 @@ fun SettingsScreen(
     onDeleteAccount: () -> Unit,
     currentLanguage: AppLanguage,
     onLanguageChanged: (AppLanguage) -> Unit,
+    isBenchMode: Boolean? = null,
+    onBenchModeChanged: ((Boolean) -> Unit)? = null,
+    isChipseeTripActive: Boolean = false,
 ) {
     var isLanguageMenuExpanded by remember { mutableStateOf(false) }
     Column(
@@ -98,6 +101,28 @@ fun SettingsScreen(
         }
 
         Spacer(Modifier.height(24.dp))
+
+        if (isBenchMode != null && onBenchModeChanged != null) {
+            SettingsSectionTitle("Chipsee: режим работы")
+            SettingsGroup {
+                SettingsRow(
+                    title = "Стендовый режим",
+                    value = if (isBenchMode) "Включён" else "Выключен",
+                    onClick = { onBenchModeChanged(!isBenchMode) },
+                )
+            }
+            SettingsFootnote(
+                text = if (isBenchMode)
+                    "На столе: поездка вручную через Старт/Стоп. Пороги движения 10/80 секунд не применяются."
+                else
+                    "В автомобиле: автоматический старт через 10 секунд движения, остановка через 80 секунд.",
+            )
+            if (isBenchMode) {
+                Spacer(Modifier.height(16.dp))
+                ChipseeBenchSensorPanel(allowBridgeRead = !isChipseeTripActive)
+            }
+            Spacer(Modifier.height(24.dp))
+        }
 
         SettingsSectionTitle(stringResource(R.string.settings_app))
 

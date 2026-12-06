@@ -56,30 +56,25 @@ class TelemetryAuthManager(
         val deviceId = deviceIdProvider.get()
         val keyId = keyIdStore.getOrCreate(deviceId)
 
-        Log.d("TelemetryDelivery", "auth: request challenge")
-        val challenge = authApi.requestChallenge()
-        Log.d("TelemetryDelivery", "auth: challenge received id=${challenge.challengeId}")
-
-        val request = AuthRegisterRequestDto(
-            deviceId = deviceId,
-            keyId = keyId,
-            challengeId = challenge.challengeId,
-            attestationObjectB64 = TelemetryAuthConfig.STUB_ATTESTATION_OBJECT_B64,
-            platform = TelemetryAuthConfig.PLATFORM,
-            appPackage = TelemetryAuthConfig.APP_PACKAGE,
-
-            appVersion = deviceIdProvider.appVersion(),
-            appBuild = deviceIdProvider.appBuild(),
-            iosVersion = deviceIdProvider.androidVersionLabel(),
-            deviceModel = deviceIdProvider.deviceModel(),
-            locale = deviceIdProvider.localeTag(),
-            timezone = deviceIdProvider.timezoneId(),
-        )
-
-        Log.d("TelemetryDelivery", "auth: register deviceId=$deviceId keyId=$keyId")
-        val response = authApi.register(request)
+        Log.d("TelemetryDelivery", "auth: request regional challenge and register")
+        val response = authApi.registerWithRegionalChallenge { challenge ->
+            Log.d("TelemetryDelivery", "auth: challenge received for regional registration")
+            AuthRegisterRequestDto(
+                deviceId = deviceId,
+                keyId = keyId,
+                challengeId = challenge.challengeId,
+                attestationObjectB64 = TelemetryAuthConfig.STUB_ATTESTATION_OBJECT_B64,
+                platform = TelemetryAuthConfig.PLATFORM,
+                appPackage = TelemetryAuthConfig.APP_PACKAGE,
+                appVersion = deviceIdProvider.appVersion(),
+                appBuild = deviceIdProvider.appBuild(),
+                iosVersion = deviceIdProvider.androidVersionLabel(),
+                deviceModel = deviceIdProvider.deviceModel(),
+                locale = deviceIdProvider.localeTag(),
+                timezone = deviceIdProvider.timezoneId(),
+            )
+        }
         Log.d("TelemetryDelivery", "auth: register success")
-
         return response
     }
 

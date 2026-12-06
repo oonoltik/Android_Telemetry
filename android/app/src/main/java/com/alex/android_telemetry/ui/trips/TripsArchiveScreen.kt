@@ -1,6 +1,7 @@
 package com.alex.android_telemetry.ui.trips
 
 import android.content.Context
+import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,10 +60,16 @@ fun TripsArchiveScreen(
     tripApi: TripApi,
     deviceId: String,
     driverId: String,
+    initialReport: TripReportDto? = null,
+    undeliveredBatchCountProvider: suspend (String) -> Int = { 0 },
+    deliveredBatchCountProvider: (String) -> Int = { 0 },
+    onTripDeliveryCaughtUp: suspend (String) -> Unit = {},
     onBack: () -> Unit,
 ) {
     var trips by remember { mutableStateOf<List<TripSummaryDto>>(emptyList()) }
-    var selectedTrip by remember { mutableStateOf<TripSummaryDto?>(null) }
+    var selectedTrip by remember(initialReport?.sessionId) {
+        mutableStateOf(initialReport?.toTripSummaryDto())
+    }
     var loading by remember { mutableStateOf(false) }
     var loadedOnce by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -101,8 +108,18 @@ fun TripsArchiveScreen(
             tripApi = tripApi,
             deviceId = deviceId,
             trip = trip,
+            initialReport = initialReport?.takeIf { it.sessionId == trip.sessionId },
             archiveTrips = trips,
-            onBack = { selectedTrip = null },
+            autoRefreshAfterFinish = initialReport?.sessionId == trip.sessionId,
+            undeliveredBatchCountProvider = undeliveredBatchCountProvider,
+            deliveredBatchCountProvider = deliveredBatchCountProvider,
+            onTripDeliveryCaughtUp = onTripDeliveryCaughtUp,
+            onBack = {
+                selectedTrip = null
+                if (initialReport != null) {
+                    onBack()
+                }
+            },
         )
         return
     }
@@ -327,6 +344,26 @@ private fun ArchiveTripsList(
     }
 }
 
+private fun TripReportDto.toTripSummaryDto(): TripSummaryDto =
+    TripSummaryDto(
+        sessionId = sessionId,
+        driverId = driverId,
+        clientStartedAt = clientStartedAt,
+        clientEndedAt = clientEndedAt,
+        receivedStartedAt = receivedStartedAt,
+        receivedEndedAt = receivedEndedAt,
+        distanceKm = distanceKm,
+        tripScore = tripScore,
+        tripScoreExposure = tripScoreExposure,
+        tripPreset = tripPreset,
+        scoreV2 = scoreV2,
+        drivingLoad = drivingLoad,
+        avgSpeedKmh = speedAvgKmh,
+        drivingMode = drivingMode,
+        tripDurationSec = tripDurationSec,
+    )
+
+
 @Composable
 private fun SwiftArchiveListSheet(
     content: @Composable () -> Unit,
@@ -341,50 +378,254 @@ private fun SwiftArchiveListSheet(
     }
 }
 
+private sealed class TripReportCalculationState {
+    data class InProgress(val percent: Int) : TripReportCalculationState()
+    object Completed : TripReportCalculationState()
+}
+
+private fun calculateTripReportProgressPercent(
+    serverBatches: Int,
+    deliveredBatches: Int,
+    localPending: Int,
+    deliveryCaughtUp: Boolean,
+): Int {
+    if (deliveryCaughtUp) {
+        return 100
+    }
+
+    val totalExpected = deliveredBatches.toLong() + localPending.toLong()
+    if (totalExpected <= 0L) {
+        return 0
+    }
+
+    val rawPercent = (
+        serverBatches.coerceAtLeast(0).toLong() * 100L / totalExpected
+    ).toInt()
+
+    return rawPercent.coerceIn(0, 99)
+}
+
 @Composable
 private fun TripReportScreen(
     tripApi: TripApi,
     deviceId: String,
     trip: TripSummaryDto,
+    initialReport: TripReportDto? = null,
     archiveTrips: List<TripSummaryDto>,
+    autoRefreshAfterFinish: Boolean,
+    undeliveredBatchCountProvider: suspend (String) -> Int,
+    deliveredBatchCountProvider: (String) -> Int,
+    onTripDeliveryCaughtUp: suspend (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    var report by remember { mutableStateOf<TripReportDto?>(null) }
+    var report by remember(trip.sessionId) { mutableStateOf(initialReport) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var pollingIteration by remember { mutableIntStateOf(0) }
+    var pollingIteration by remember(trip.sessionId) { mutableIntStateOf(0) }
+    var calculationState by remember(trip.sessionId) {
+        mutableStateOf<TripReportCalculationState?>(null)
+    }
 
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    fun loadReport() {
-        scope.launch {
+    suspend fun fetchReportOnce(showLoading: Boolean): TripReportDto? {
+        if (showLoading) {
             loading = true
-            error = null
+        }
+        error = null
 
-            try {
-                report = tripApi.fetchTripReport(
-                    deviceId = deviceId,
-                    sessionId = trip.sessionId,
-                    driverId = trip.driverId.orEmpty(),
-                )
-            } catch (t: Throwable) {
+        return try {
+            tripApi.fetchTripReport(
+                deviceId = deviceId,
+                sessionId = trip.sessionId,
+                driverId = trip.driverId.orEmpty(),
+            ).also { freshReport ->
+                report = freshReport
+            }
+        } catch (t: Throwable) {
+            if (report == null) {
                 error = localizedArchiveError(context, t)
-            } finally {
+            } else {
+                Log.w(
+                    "UI",
+                    "trip report refresh failed sessionId=${trip.sessionId} error=${t.message}",
+                    t,
+                )
+            }
+            null
+        } finally {
+            if (showLoading) {
                 loading = false
             }
         }
     }
 
-    LaunchedEffect(trip.sessionId) {
-        loadReport()
+    fun loadReport() {
+        scope.launch {
+            fetchReportOnce(showLoading = report == null)
+        }
     }
 
-    LaunchedEffect(report?.sessionId, report?.batchesMissingCount) {
+    LaunchedEffect(trip.sessionId) {
+        fetchReportOnce(showLoading = report == null)
+    }
+
+    // Auto-opened report after Stop:
+    // keep refreshing while this trip still has local undelivered batches,
+    // then keep refreshing for a short server settle window because the
+    // production backend performs adaptive full trip refresh asynchronously.
+    LaunchedEffect(trip.sessionId, autoRefreshAfterFinish) {
+        if (!autoRefreshAfterFinish) {
+            return@LaunchedEffect
+        }
+
+        var settleStartedAtMs: Long? = null
+        var priorityReleased = false
+        pollingIteration = 0
+
+        // Publish a real progress value immediately, before the first polling delay.
+        run {
+            val initialLocalPending = runCatching {
+                undeliveredBatchCountProvider(trip.sessionId)
+            }.getOrNull()
+
+            val initialDeliveredBatches = runCatching {
+                deliveredBatchCountProvider(trip.sessionId)
+            }.getOrNull()
+
+            if (initialLocalPending != null && initialDeliveredBatches != null) {
+                val initialServerBatches = report?.batchesCount ?: 0
+                val initialDeliveryCaughtUp =
+                    initialLocalPending == 0 &&
+                        initialServerBatches >= initialDeliveredBatches
+
+                calculationState = TripReportCalculationState.InProgress(
+                    percent = calculateTripReportProgressPercent(
+                        serverBatches = initialServerBatches,
+                        deliveredBatches = initialDeliveredBatches,
+                        localPending = initialLocalPending,
+                        deliveryCaughtUp = initialDeliveryCaughtUp,
+                    ),
+                )
+            }
+        }
+
+        while (true) {
+            pollingIteration += 1
+            delay(if (pollingIteration <= 10) 2_000L else 5_000L)
+
+            val localPending = runCatching {
+                undeliveredBatchCountProvider(trip.sessionId)
+            }.onFailure { t ->
+                Log.w(
+                    "UI",
+                    "trip report local pending count failed sessionId=${trip.sessionId} error=${t.message}",
+                    t,
+                )
+            }.getOrDefault(Int.MAX_VALUE)
+
+            val deliveredBatches = runCatching {
+                deliveredBatchCountProvider(trip.sessionId)
+            }.onFailure { t ->
+                Log.w(
+                    "UI",
+                    "trip report delivered count failed sessionId=${trip.sessionId} error=${t.message}",
+                    t,
+                )
+            }.getOrDefault(Int.MAX_VALUE)
+
+            val freshReport = fetchReportOnce(showLoading = false)
+            val serverBatches = freshReport?.batchesCount ?: report?.batchesCount ?: 0
+            val deliveryCaughtUp =
+                localPending == 0 &&
+                    deliveredBatches != Int.MAX_VALUE &&
+                    serverBatches >= deliveredBatches
+
+            val calculationPercent = if (
+                localPending != Int.MAX_VALUE &&
+                deliveredBatches != Int.MAX_VALUE
+            ) {
+                calculateTripReportProgressPercent(
+                    serverBatches = serverBatches,
+                    deliveredBatches = deliveredBatches,
+                    localPending = localPending,
+                    deliveryCaughtUp = deliveryCaughtUp,
+                ).also { percent ->
+                    calculationState = TripReportCalculationState.InProgress(percent)
+                }
+            } else {
+                null
+            }
+
+            Log.d(
+                "UI",
+                "trip report auto-refresh sessionId=${trip.sessionId} " +
+                    "iteration=$pollingIteration localPending=$localPending " +
+                    "delivered=$deliveredBatches serverBatches=$serverBatches " +
+                    "deliveryCaughtUp=$deliveryCaughtUp calculationPercent=$calculationPercent",
+            )
+
+            val nowMs = System.currentTimeMillis()
+
+            if (!deliveryCaughtUp) {
+                settleStartedAtMs = null
+                continue
+            }
+
+            if (!priorityReleased) {
+                runCatching {
+                    onTripDeliveryCaughtUp(trip.sessionId)
+                }.onSuccess {
+                    priorityReleased = true
+                    Log.d(
+                        "UI",
+                        "trip report delivery priority released sessionId=${trip.sessionId}",
+                    )
+                }.onFailure { error ->
+                    Log.w(
+                        "UI",
+                        "trip report delivery priority release failed sessionId=${trip.sessionId} error=${error.message}",
+                        error,
+                    )
+                }
+            }
+
+            if (settleStartedAtMs == null) {
+                settleStartedAtMs = nowMs
+                Log.d(
+                    "UI",
+                    "trip report delivery caught up sessionId=${trip.sessionId} -> server settle window started",
+                )
+            }
+
+            if (nowMs - (settleStartedAtMs ?: nowMs) >= 30_000L) {
+                calculationState = TripReportCalculationState.Completed
+                Log.d(
+                    "UI",
+                    "trip report auto-refresh complete sessionId=${trip.sessionId} " +
+                        "serverBatches=${freshReport?.batchesCount ?: report?.batchesCount}",
+                )
+                break
+            }
+        }
+    }
+
+    // Preserve the previous archive behavior for manually opened reports
+    // that already advertise explicit gaps in server-side batch sequence.
+    LaunchedEffect(
+        report?.sessionId,
+        report?.batchesMissingCount,
+        autoRefreshAfterFinish,
+    ) {
+        if (autoRefreshAfterFinish) {
+            return@LaunchedEffect
+        }
+
         while ((report?.batchesMissingCount ?: 0) > 0) {
             pollingIteration += 1
             delay(if (pollingIteration < 10) 2_000L else 5_000L)
-            loadReport()
+            fetchReportOnce(showLoading = false)
         }
     }
 
@@ -420,6 +661,7 @@ private fun TripReportScreen(
                 report = r,
                 archiveTrips = archiveTrips,
                 currentTrip = trip,
+                calculationState = calculationState,
                 onRefresh = { loadReport() },
             )
         }
@@ -464,6 +706,7 @@ private fun SwiftReportMainSheet(
     report: TripReportDto,
     archiveTrips: List<TripSummaryDto>,
     currentTrip: TripSummaryDto,
+    calculationState: TripReportCalculationState?,
     onRefresh: () -> Unit,
 ) {
     val score = report.scoreV2 ?: report.tripScore
@@ -516,6 +759,26 @@ private fun SwiftReportMainSheet(
             modifier = Modifier.fillMaxWidth(),
             textAlign = TextAlign.Center,
         )
+
+        calculationState?.let { state ->
+            Text(
+                text = when (state) {
+                    is TripReportCalculationState.InProgress ->
+                        stringResource(
+                            R.string.trip_report_final_calculation_progress,
+                            state.percent,
+                        )
+
+                    TripReportCalculationState.Completed ->
+                        stringResource(R.string.trip_report_calculation_completed)
+                },
+                color = Color(0xFF8A8A8E),
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center,
+            )
+        }
 
         Text(
             text = localizedDrivingModeRu(report.drivingMode),

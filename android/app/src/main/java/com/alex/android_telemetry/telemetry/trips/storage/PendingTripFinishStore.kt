@@ -50,7 +50,9 @@ class PendingTripFinishStore(
                 "PendingTripFinishStore.getAll(): decode failed ${it.message}",
                 it
             )
-            emptyList()
+            // Treat malformed storage as an error, not an empty queue.
+            // Otherwise the next save can silently erase all pending finishes.
+            throw IllegalStateException("Unparseable persistent trip finish queue", it)
         }
     }
 
@@ -171,9 +173,11 @@ class PendingTripFinishStore(
             items
         )
 
-        prefs.edit()
-            .putString(KEY_ITEMS, raw)
-            .apply()
+        // A finish record must survive an immediate ignition-off after recovery.
+        // commit() is synchronous; apply() could be lost with the next power cut.
+        if (!prefs.edit().putString(KEY_ITEMS, raw).commit()) {
+            throw IllegalStateException("Unable to persist pending trip finishes")
+        }
     }
 
     private companion object {

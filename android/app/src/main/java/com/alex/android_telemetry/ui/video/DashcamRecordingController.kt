@@ -7,6 +7,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.PendingRecording
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
@@ -68,7 +69,16 @@ class DashcamRecordingController(
     private val recorder =
         Recorder.Builder()
             .setQualitySelector(
-                QualitySelector.from(Quality.FHD),
+                QualitySelector.fromOrderedList(
+                    listOf(
+                        Quality.FHD,
+                        Quality.HD,
+                        Quality.SD,
+                    ),
+                    FallbackStrategy.lowerQualityOrHigherThan(
+                        Quality.SD,
+                    ),
+                ),
             )
             .build()
 

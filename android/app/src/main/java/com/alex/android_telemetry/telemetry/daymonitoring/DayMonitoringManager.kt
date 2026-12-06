@@ -1,6 +1,7 @@
 package com.alex.android_telemetry.telemetry.daymonitoring
 
 import android.util.Log
+import com.alex.android_telemetry.BuildConfig
 import com.alex.android_telemetry.sensors.api.ActivityRecognitionSource
 import com.alex.android_telemetry.telemetry.domain.model.ActivitySample
 import com.alex.android_telemetry.telemetry.runtime.TelemetryFacade
@@ -9,42 +10,68 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class DayMonitoringManager(
     private val scope: CoroutineScope,
     private val activityRecognitionSource: ActivityRecognitionSource,
     private val telemetryFacade: TelemetryFacade,
     private val stateStore: DayMonitoringStateStore,
+    private val modeStore: ChipseeModeStore,
     private val tripGate: ActivityRecognitionTripGate = ActivityRecognitionTripGate(),
     private val onAutoStartRequested: suspend () -> Unit,
     private val onAutoStopRequested: suspend () -> Unit,
 ) {
     private var collectionJob: Job? = null
+    private val sourceMutex = Mutex()
+
+    // Keep a dedicated standby motion source alive while idle. Trip sensors have
+    // a separate instance and cannot accidentally stop auto-trip detection.
+    private suspend fun reconcileSource() {
+        if (BuildConfig.USES_GMS_ACTIVITY_RECOGNITION) return
+        sourceMutex.withLock {
+            if (stateStore.load().enabled && !modeStore.isBenchMode()) {
+                activityRecognitionSource.start()
+            } else {
+                activityRecognitionSource.stop()
+            }
+        }
+    }
 
     fun start() {
         if (collectionJob != null) return
 
+        collectionJob = activityRecognitionSource.samples
+            .onEach { sample -> handleSample(sample) }
+            .launchIn(scope)
+
         scope.launch {
             syncRuntimeState()
+            reconcileSource()
         }
-
-        collectionJob = activityRecognitionSource.samples
-            .onEach { sample ->
-                handleSample(sample)
-            }
-            .launchIn(scope)
     }
 
     fun stop() {
         collectionJob?.cancel()
         collectionJob = null
         tripGate.reset()
+        if (!BuildConfig.USES_GMS_ACTIVITY_RECOGNITION) {
+            scope.launch {
+                sourceMutex.withLock { activityRecognitionSource.stop() }
+            }
+        }
     }
 
     fun enable() {
+        if (modeStore.isBenchMode()) {
+            Log.d("DayMonitoring", "bench mode: automatic movement tracking suppressed")
+            return
+        }
         stateStore.setEnabled(true)
         scope.launch {
             syncRuntimeState()
+            reconcileSource()
         }
         Log.d("DayMonitoring", "enabled=true")
     }
@@ -72,6 +99,7 @@ class DayMonitoringManager(
 
             stateStore.markAutoTripStopped()
             syncRuntimeState()
+            reconcileSource()
         }
 
         Log.d("DayMonitoring", "enabled=false")
@@ -92,7 +120,7 @@ class DayMonitoringManager(
         telemetryFacade.recordActivitySample(sample)
 
         val dmState = stateStore.load()
-        if (!dmState.enabled) return
+        if (!dmState.enabled || modeStore.isBenchMode()) return
 
         val runtime = telemetryFacade.observeState().value
         val currentSessionId = runtime.sessionId

@@ -494,6 +494,9 @@ Move the glass carefully — the water reacts to motion and may spill. The fish 
     <string name="guide_rating_smoothness">Smoothness</string>
     <string name="guide_rating_speed">Speed</string>
 
+    <string name="trip_report_final_calculation_progress">Final calculation in progress — %1$d%% complete</string>
+    <string name="trip_report_calculation_completed">Calculation complete</string>
+
 
 
 

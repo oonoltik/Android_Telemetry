@@ -1,21 +1,54 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
+# Telemetry OEM/AOSP protected build rules
 #
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Goal: allow R8 to shrink and obfuscate application code as much as possible.
+# AndroidX, CameraX, Room, WorkManager and ML Kit ship consumer ProGuard/R8 rules;
+# do not broadly -keep the whole application package, because that would defeat
+# the purpose of this protected OEM test build.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Preserve metadata commonly needed by Kotlin/serialization/reflection-based libraries.
+-keepattributes *Annotation*
+-keepattributes Signature
+-keepattributes InnerClasses,EnclosingMethod
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep native method declarations. ML Kit face detection includes JNI/native code.
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep enum valueOf()/values() members when optimizers inspect them reflectively.
+-keepclassmembers enum * {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# Keep Parcelable creators when present.
+-keepclassmembers class * implements android.os.Parcelable {
+    public static final android.os.Parcelable$Creator CREATOR;
+}
+
+# Keep Kotlin serialization-generated serializer entry points if referenced reflectively.
+-keepclassmembers class **$$serializer {
+    public static ** INSTANCE;
+}
+
+# Preserve source file/line info only in the mapping file, not readable original source names
+# inside stack traces shipped to the OEM.
+-renamesourcefileattribute SourceFile
+
+# --- ML Kit / Google component discovery ---
+-keep class com.google.mlkit.** { *; }
+-keep interface com.google.mlkit.** { *; }
+
+-keep class com.google.firebase.components.** { *; }
+-keep interface com.google.firebase.components.** { *; }
+
+-keep class com.google.android.gms.common.internal.** { *; }
+
+# Keep component registrars instantiated through reflection
+-keep class * implements com.google.firebase.components.ComponentRegistrar {
+    public <init>();
+}
+
+-keep class com.google.mlkit.vision.face.internal.FaceRegistrar {
+    public <init>();
+}

@@ -38,7 +38,14 @@ class TripRepository(
         return tripFinishManager.finishTrip(command)
     }
 
-    suspend fun retryPendingFinishes() {
-        tripFinishManager.retryPendingFinishes()
+    suspend fun queuePowerLossFinish(command: FinishCommand): TripFinishResult =
+        tripFinishManager.queuePowerLossFinish(command)
+
+    suspend fun retryPendingFinishes(): List<TripReportDto> {
+        return tripFinishManager.retryPendingFinishes()
+    }
+
+    suspend fun retryPendingFinishForSession(sessionId: String): TripReportDto? {
+        return tripFinishManager.retryPendingFinishForSession(sessionId)
     }
 }

@@ -12,6 +12,11 @@ import com.alex.android_telemetry.telemetry.trips.api.TripSummaryDto
 import com.alex.android_telemetry.telemetry.trips.finish.FinishRetryGateway
 import com.alex.android_telemetry.telemetry.trips.storage.PendingTripFinishGateway
 import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryStatsReader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -21,6 +26,134 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TripFinishManagerLifecycleTest {
+
+    @Test
+    fun http_200_without_eu_finish_confirmation_is_kept_for_retry() = runBlocking {
+        val api = FakeTripApi().apply { persistFinishOnServer = false }
+        val store = FakePendingStore()
+        val stats = FakeDeliveryStats().apply { setDelivered("session-1", 1) }
+        val manager = TripFinishManager(api, store, stats, FakeFinishRetryScheduler())
+        assertTrue(manager.finishTrip(finishCommand()) is TripFinishResult.Queued)
+        assertEquals(1, api.finishCalls)
+        assertEquals(1, api.fetchCalls)
+        assertTrue(store.exists("session-1"))
+        assertEquals(finishCommand().clientEndedAt, store.getBySessionId("session-1")?.clientEndedAt)
+    }
+
+    @Test
+    fun pending_finish_waits_for_eu_late_batches_without_second_post() = runBlocking {
+        val api = FakeTripApi().apply { serverBatches = 1 }
+        val store = FakePendingStore()
+        val stats = FakeDeliveryStats().apply { setDelivered("session-1", 2) }
+        val manager = TripFinishManager(api, store, stats, FakeFinishRetryScheduler())
+
+        assertTrue(manager.finishTrip(finishCommand()) is TripFinishResult.Queued)
+        assertTrue(store.exists("session-1"))
+        assertEquals(1, api.finishCalls)
+
+        api.serverBatches = 2
+        val reports = manager.retryPendingFinishes()
+        assertEquals(1, reports.size)
+        assertEquals(1, api.finishCalls)
+        assertFalse(store.exists("session-1"))
+    }
+
+    @Test
+    fun eu_end_advances_when_late_packet_contains_newer_event() = runBlocking {
+        val api = FakeTripApi().apply { serverEndOverride = "2026-11-23T22:12:29Z" }
+        val store = FakePendingStore()
+        val stats = FakeDeliveryStats().apply { setDelivered("session-1", 2) }
+        val manager = TripFinishManager(api, store, stats, FakeFinishRetryScheduler())
+        val finished = manager.finishTrip(finishCommand())
+        assertTrue(finished is TripFinishResult.Sent)
+        assertEquals(1, api.finishCalls)
+        assertFalse(store.exists("session-1"))
+    }
+
+    @Test
+    fun eu_end_earlier_than_local_finish_is_not_confirmed() = runBlocking {
+        val api = FakeTripApi().apply { serverEndOverride = "2020-01-01T00:00:00Z" }
+        val store = FakePendingStore()
+        val stats = FakeDeliveryStats().apply { setDelivered("session-1", 1) }
+        val manager = TripFinishManager(api, store, stats, FakeFinishRetryScheduler())
+        val finished = manager.finishTrip(finishCommand())
+        assertTrue(finished is TripFinishResult.Queued)
+        assertTrue(store.exists("session-1"))
+    }
+
+    @Test
+    fun simultaneous_retry_workers_across_managers_send_one_finish() = runBlocking {
+        val api = FakeTripApi().apply { sendDelayMs = 80 }
+        val store = FakePendingStore().apply {
+            upsert(pendingFinish(queuedBecauseNoDeliveredBatches = true))
+        }
+        val stats = FakeDeliveryStats().apply { setDelivered("session-1", 2) }
+        val scheduler = FakeFinishRetryScheduler()
+        val first = TripFinishManager(api, store, stats, scheduler)
+        val second = TripFinishManager(api, store, stats, scheduler)
+        coroutineScope {
+            (0 until 12).map { n ->
+                async(Dispatchers.Default) {
+                    if (n % 2 == 0) first.retryPendingFinishes()
+                    else second.retryPendingFinishForSession("session-1")
+                }
+            }.awaitAll()
+        }
+        assertEquals(1, api.finishCalls)
+        assertFalse(store.exists("session-1"))
+    }
+
+    @Test
+    fun immediate_finish_is_durable_before_network_request() = runBlocking {
+        val api = FakeTripApi()
+        val store = FakePendingStore()
+        val stats = FakeDeliveryStats().apply { setDelivered("session-1", 1) }
+        api.onBeforeFinish = { assertTrue(store.exists("session-1")) }
+        val manager = TripFinishManager(api, store, stats, FakeFinishRetryScheduler())
+        assertTrue(manager.finishTrip(finishCommand()) is TripFinishResult.Sent)
+        assertEquals(1, api.finishCalls)
+        assertFalse(store.exists("session-1"))
+    }
+
+    @Test
+    fun repeated_power_loss_queue_preserves_first_finish_timestamp() = runBlocking {
+        val api = FakeTripApi()
+        val store = FakePendingStore()
+        val manager = TripFinishManager(api, store, FakeDeliveryStats(), FakeFinishRetryScheduler())
+        val original = finishCommand().copy(finishReason = "power_loss")
+        val changed = original.copy(clientEndedAt = "2026-05-01T00:00:00Z")
+        manager.queuePowerLossFinish(original)
+        manager.queuePowerLossFinish(changed)
+        assertEquals(original.clientEndedAt, store.getBySessionId("session-1")!!.clientEndedAt)
+        assertEquals(0, api.finishCalls)
+    }
+
+
+    @Test
+    fun power_loss_finish_is_queued_without_waiting_for_network() = runBlocking {
+        val api = FakeTripApi()
+        val store = FakePendingStore()
+        val stats = FakeDeliveryStats()
+        val scheduler = FakeFinishRetryScheduler()
+        stats.setDelivered("session-1", 10)
+        val manager = TripFinishManager(
+            tripApi = api,
+            pendingStore = store,
+            deliveryStatsStore = stats,
+            finishRetryScheduler = scheduler,
+        )
+        val result = manager.queuePowerLossFinish(
+            finishCommand().copy(finishReason = "power_loss")
+        )
+        assertTrue(result is TripFinishResult.Queued)
+        assertEquals(0, api.finishCalls)
+        assertEquals(1, scheduler.scheduleCalls)
+        val pending = store.getBySessionId("session-1")
+        requireNotNull(pending)
+        assertEquals("power_loss", pending.finishReason)
+        assertTrue(pending.queuedBecauseNoDeliveredBatches)
+    }
+
 
     @Test
     fun delivered_zero_queues_finish_and_does_not_call_api() = runBlocking {
@@ -114,7 +247,8 @@ class TripFinishManagerLifecycleTest {
         requireNotNull(pending)
 
         assertFalse(pending.queuedBecauseNoDeliveredBatches)
-        assertEquals(0, pending.retryCount)
+        // The failed network attempt is now durably counted, not discarded.
+        assertEquals(1, pending.retryCount)
         assertTrue(pending.lastError?.contains("HTTP 500") == true)
     }
 
@@ -475,21 +609,31 @@ class TripFinishManagerLifecycleTest {
         var finishCalls: Int = 0
         var lastPending: PendingTripFinishDto? = null
         var failWith: Throwable? = null
+        var sendDelayMs: Long = 0
+        var onBeforeFinish: (() -> Unit)? = null
+        var persistFinishOnServer: Boolean = true
+        var serverBatches: Int = 100
+        var fetchCalls: Int = 0
+        var acknowledged: PendingTripFinishDto? = null
+        var serverEndOverride: String? = null
 
         override suspend fun performFinishTrip(
             pending: PendingTripFinishDto,
         ): TripReportDto {
+            onBeforeFinish?.invoke()
             finishCalls += 1
+            if (sendDelayMs > 0) delay(sendDelayMs)
             lastPending = pending
 
             failWith?.let { throw it }
+            if (persistFinishOnServer) acknowledged = pending
 
             return TripReportDto(
                 sessionId = pending.sessionId,
                 driverId = pending.driverId,
                 deviceId = pending.deviceId,
-                clientEndedAt = pending.clientEndedAt,
-                batchesCount = 1,
+                clientEndedAt = if (persistFinishOnServer) pending.clientEndedAt else null,
+                batchesCount = serverBatches,
                 samplesCount = 10,
                 eventsCount = 0,
                 tripScore = 100.0,
@@ -515,7 +659,18 @@ class TripFinishManagerLifecycleTest {
             sessionId: String,
             driverId: String,
         ): TripReportDto {
-            error("not used")
+            fetchCalls += 1
+            return TripReportDto(
+                sessionId = sessionId,
+                driverId = driverId,
+                deviceId = deviceId,
+                clientEndedAt = serverEndOverride ?: acknowledged?.clientEndedAt,
+                batchesCount = serverBatches,
+                samplesCount = 10,
+                eventsCount = 0,
+                tripScore = 100.0,
+                worstBatchScore = 100.0,
+            )
         }
     }
 
