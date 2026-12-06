@@ -1,5 +1,7 @@
 package com.alex.android_telemetry.telemetry.domain
 
+import com.alex.android_telemetry.BuildConfig
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -9,16 +11,25 @@ class AndroidManifestServicePolicyTest {
 
     @Test
     fun manifest_declares_required_telemetry_permissions() {
-        val manifest = androidManifest()
+        val manifest = androidManifestForCurrentFlavor()
 
         assertTrue(
             "ACCESS_FINE_LOCATION permission must be declared for telemetry capture",
             manifest.hasUsesPermission("android.permission.ACCESS_FINE_LOCATION"),
         )
-        assertTrue(
-            "ACTIVITY_RECOGNITION permission must be declared for day monitoring",
-            manifest.hasUsesPermission("android.permission.ACTIVITY_RECOGNITION"),
-        )
+
+        if (BuildConfig.USES_GMS_ACTIVITY_RECOGNITION) {
+            assertTrue(
+                "GMS flavor must declare ACTIVITY_RECOGNITION permission for Google Activity Recognition",
+                manifest.hasUsesPermission("android.permission.ACTIVITY_RECOGNITION"),
+            )
+        } else {
+            assertFalse(
+                "AOSP flavor must not declare ACTIVITY_RECOGNITION because Google Activity Recognition is not used",
+                manifest.hasUsesPermission("android.permission.ACTIVITY_RECOGNITION"),
+            )
+        }
+
         assertTrue(
             "FOREGROUND_SERVICE permission must be declared for foreground telemetry service",
             manifest.hasUsesPermission("android.permission.FOREGROUND_SERVICE"),
@@ -27,7 +38,7 @@ class AndroidManifestServicePolicyTest {
 
     @Test
     fun manifest_declares_location_foreground_service_permission_on_android_14_plus() {
-        val manifest = androidManifest()
+        val manifest = androidManifestForCurrentFlavor()
 
         assertTrue(
             "FOREGROUND_SERVICE_LOCATION must be declared for Android 14+ location foreground service policy",
@@ -37,7 +48,7 @@ class AndroidManifestServicePolicyTest {
 
     @Test
     fun telemetry_foreground_service_is_declared_and_not_exported() {
-        val manifest = androidManifest()
+        val manifest = androidManifestForCurrentFlavor()
 
         val service = manifest.findServiceContaining("Telemetry")
 
@@ -53,7 +64,7 @@ class AndroidManifestServicePolicyTest {
 
     @Test
     fun telemetry_foreground_service_declares_location_service_type() {
-        val manifest = androidManifest()
+        val manifest = androidManifestForCurrentFlavor()
 
         val service = manifest.findServiceContaining("Telemetry")
 
@@ -67,34 +78,51 @@ class AndroidManifestServicePolicyTest {
     }
 }
 
-private fun androidManifest(): ParsedAndroidManifest {
-    val candidates = listOf(
-        File("src/main/AndroidManifest.xml"),
-        File("app/src/main/AndroidManifest.xml"),
+private fun androidManifestForCurrentFlavor(): ParsedAndroidManifest {
+    val flavor = BuildConfig.PLATFORM_SERVICES
+
+    val candidateGroups = listOf(
+        listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+        ),
+        listOf(
+            File("src/$flavor/AndroidManifest.xml"),
+            File("app/src/$flavor/AndroidManifest.xml"),
+        ),
     )
 
-    val file = candidates.firstOrNull { it.exists() }
-        ?: error("AndroidManifest.xml not found. Checked: ${candidates.joinToString { it.path }}")
+    val files = candidateGroups.mapNotNull { candidates ->
+        candidates.firstOrNull { it.exists() }
+    }
 
-    val document = DocumentBuilderFactory
-        .newInstance()
-        .newDocumentBuilder()
-        .parse(file)
+    check(files.isNotEmpty()) {
+        "AndroidManifest.xml not found for main/$flavor source sets."
+    }
 
-    return ParsedAndroidManifest(document)
+    val documents = files.map { file ->
+        DocumentBuilderFactory
+            .newInstance()
+            .newDocumentBuilder()
+            .parse(file)
+    }
+
+    return ParsedAndroidManifest(documents)
 }
 
 private class ParsedAndroidManifest(
-    private val document: org.w3c.dom.Document,
+    private val documents: List<org.w3c.dom.Document>,
 ) {
     fun hasUsesPermission(permission: String): Boolean {
-        val nodes = document.getElementsByTagName("uses-permission")
+        for (document in documents) {
+            val nodes = document.getElementsByTagName("uses-permission")
 
-        for (index in 0 until nodes.length) {
-            val node = nodes.item(index)
+            for (index in 0 until nodes.length) {
+                val node = nodes.item(index)
 
-            if (node.androidAttribute("name") == permission) {
-                return true
+                if (node.androidAttribute("name") == permission) {
+                    return true
+                }
             }
         }
 
@@ -102,14 +130,16 @@ private class ParsedAndroidManifest(
     }
 
     fun findServiceContaining(namePart: String): org.w3c.dom.Node? {
-        val nodes = document.getElementsByTagName("service")
+        for (document in documents) {
+            val nodes = document.getElementsByTagName("service")
 
-        for (index in 0 until nodes.length) {
-            val node = nodes.item(index)
-            val name = node.androidAttribute("name") ?: continue
+            for (index in 0 until nodes.length) {
+                val node = nodes.item(index)
+                val name = node.androidAttribute("name") ?: continue
 
-            if (name.contains(namePart, ignoreCase = true)) {
-                return node
+                if (name.contains(namePart, ignoreCase = true)) {
+                    return node
+                }
             }
         }
 

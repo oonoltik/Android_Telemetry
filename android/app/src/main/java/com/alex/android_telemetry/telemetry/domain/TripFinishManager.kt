@@ -17,6 +17,7 @@ import com.alex.android_telemetry.telemetry.trips.api.TripSummaryPayloadDto
 import com.alex.android_telemetry.telemetry.trips.finish.FinishRetryGateway
 import com.alex.android_telemetry.telemetry.trips.storage.PendingTripFinishGateway
 import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryStatsReader
+import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryDrainPriorityGateway
 import kotlinx.datetime.Clock
 import java.util.Locale
 import java.util.TimeZone
@@ -32,6 +33,7 @@ class TripFinishManager(
     private val deliveryStatsStore: TripDeliveryStatsReader,
     private val finishRetryScheduler: FinishRetryGateway,
     private val pendingBatchesReader: PendingTelemetryBatchesReader? = null,
+    private val deliveryDrainPriorityStore: TripDeliveryDrainPriorityGateway? = null,
 ) {
     suspend fun finishTrip(command: FinishCommand): TripFinishResult {
         val pending = buildPending(command)
@@ -125,6 +127,22 @@ class TripFinishManager(
                 "performFinishTrip(): success sessionId=${pending.sessionId} reportSessionId=${report.sessionId} retryCount=${pending.retryCount}"
             )
 
+            // Preserve absolute delivery priority across the finish transition.
+            // This must happen before the pending-finish record is removed, otherwise
+            // the just-finished session can briefly lose priority and fall behind the old tail.
+            deliveryDrainPriorityStore?.retain(
+                sessionId = pending.sessionId,
+                driverId = pending.driverId,
+                deviceId = pending.deviceId,
+            )
+
+            if (deliveryDrainPriorityStore != null) {
+                Log.d(
+                    "TelemetryTrip",
+                    "performFinishTrip(): drain priority retained sessionId=${pending.sessionId}"
+                )
+            }
+
             pendingStore.remove(pending.sessionId)
 
             Log.d(
@@ -162,8 +180,9 @@ class TripFinishManager(
         }
     }
 
-    suspend fun retryPendingFinishes() {
+    suspend fun retryPendingFinishes(): List<TripReportDto> {
         val items = pendingStore.getAll()
+        val reports = mutableListOf<TripReportDto>()
 
         Log.d(
             "TelemetryTrip",
@@ -194,6 +213,8 @@ class TripFinishManager(
                     attempt = item.retryCount + 1,
                     storePendingOnFailure = true,
                 )
+            }.onSuccess { report ->
+                reports += report
             }.onFailure {
                 pendingStore.markAttempt(
                     sessionId = item.sessionId,
@@ -208,6 +229,57 @@ class TripFinishManager(
                 )
             }
         }
+
+        return reports
+    }
+
+    suspend fun retryPendingFinishForSession(sessionId: String): TripReportDto? {
+        val item = pendingStore.getBySessionId(sessionId)
+
+        if (item == null) {
+            Log.d(
+                "TelemetryTrip",
+                "retryPendingFinishForSession(): no pending finish sessionId=$sessionId"
+            )
+            return null
+        }
+
+        val deliveredBatches = deliveryStatsStore.getDeliveredBatches(sessionId)
+        val undeliveredBatches =
+            pendingBatchesReader?.countUndeliveredForSession(sessionId) ?: 0
+
+        Log.d(
+            "TelemetryTrip",
+            "retryPendingFinishForSession(): inspecting sessionId=$sessionId deliveredBatches=$deliveredBatches undeliveredBatches=$undeliveredBatches queuedBecauseNoDeliveredBatches=${item.queuedBecauseNoDeliveredBatches} retryCount=${item.retryCount}"
+        )
+
+        if (deliveredBatches <= 0) {
+            Log.d(
+                "TelemetryTrip",
+                "retryPendingFinishForSession(): skipped sessionId=$sessionId deliveredBatches=$deliveredBatches"
+            )
+            return null
+        }
+
+        return runCatching {
+            performFinishTrip(
+                pending = item.copy(queuedBecauseNoDeliveredBatches = false),
+                attempt = item.retryCount + 1,
+                storePendingOnFailure = true,
+            )
+        }.onFailure {
+            pendingStore.markAttempt(
+                sessionId = item.sessionId,
+                attemptedAt = Clock.System.now().toString(),
+                errorMessage = it.message,
+            )
+
+            Log.e(
+                "TelemetryTrip",
+                "retryPendingFinishForSession(): retry failed sessionId=${item.sessionId} deliveredBatches=$deliveredBatches retryCount=${item.retryCount + 1} error=${it.message}",
+                it
+            )
+        }.getOrNull()
     }
 
     private fun buildPending(command: FinishCommand): PendingTripFinishDto {

@@ -163,6 +163,10 @@ class TelemetryOrchestrator(
     private var latestAltimeter: AltimeterSample? = null
     private var latestScreenInteraction: ScreenInteractionSample? = null
 
+    // TelemetryFrame creation is driven by one canonical stream only.
+    // Raw gyro/location callbacks update the latest snapshots but never create frames.
+    private var lastCanonicalFrameAtMs: Long? = null
+
     private var manualNonAutomotiveSinceMs: Long? = null
     private var manualAutoStoppingNow: Boolean = false
 
@@ -313,6 +317,7 @@ class TelemetryOrchestrator(
             }
 
             mutableState.emit(restoredState)
+            lastCanonicalFrameAtMs = null
             startSourcesIfNeeded()
             subscribeIfNeeded()
 
@@ -380,6 +385,7 @@ class TelemetryOrchestrator(
         latestPedometer = null
         latestAltimeter = null
         latestScreenInteraction = null
+        lastCanonicalFrameAtMs = null
 
         batchBuilder.resetWindow()
 
@@ -449,9 +455,6 @@ class TelemetryOrchestrator(
         mutableState.emit(finishingState)
         runtimeStateStore.save(finishingState)
 
-        Log.d("TelemetryTrip", "stopTrip(): flushing current buffers sessionId=$sessionId")
-        flushNow(now)
-
         Log.d("TelemetryTrip", "stopTrip(): stopping sensors sessionId=$sessionId")
         accelerometerSource.stop()
         gyroscopeSource.stop()
@@ -461,11 +464,6 @@ class TelemetryOrchestrator(
         pedometerSource.stop()
         altimeterSource.stop()
         screenInteractionSource.stop()
-
-        latestActivity = null
-        latestPedometer = null
-        latestAltimeter = null
-        latestScreenInteraction = null
 
         var finalUiState = TripFinishUiState.IDLE
         var finalPendingFinish = false
@@ -557,9 +555,6 @@ class TelemetryOrchestrator(
             Log.w("TelemetryTrip", "stopTrip(): finish skipped, driverId missing sessionId=$sessionId")
         }
 
-        Log.d("TelemetryTrip", "stopTrip(): resetting batch sequence sessionId=$sessionId")
-        batchSequenceStore.reset()
-
         val stoppedState = stateMachine.stop().copy(
             pendingFinish = finalPendingFinish,
             finishUiState = finalUiState,
@@ -572,10 +567,33 @@ class TelemetryOrchestrator(
 
         collectionJob?.cancel()
         collectionJob = null
+        lastCanonicalFrameAtMs = null
+
+        scope.launch {
+            try {
+                Log.d("TelemetryTrip", "stopTrip(): background final flush started sessionId=$sessionId")
+                flushNowForState(finishingState, now)
+                Log.d("TelemetryTrip", "stopTrip(): background final flush completed sessionId=$sessionId")
+            } catch (t: Throwable) {
+                Log.e("TelemetryTrip", "stopTrip(): background final flush failed sessionId=$sessionId", t)
+            } finally {
+                latestActivity = null
+                latestPedometer = null
+                latestAltimeter = null
+                latestScreenInteraction = null
+
+                try {
+                    Log.d("TelemetryTrip", "stopTrip(): resetting batch sequence sessionId=$sessionId")
+                    batchSequenceStore.reset()
+                } catch (t: Throwable) {
+                    Log.e("TelemetryTrip", "stopTrip(): batch sequence reset failed sessionId=$sessionId", t)
+                }
+            }
+        }
 
         Log.d(
             "TelemetryTrip",
-            "stopTrip(): completed sessionId=$sessionId finishUiState=$finalUiState pendingFinish=$finalPendingFinish"
+            "stopTrip(): completed sessionId=$sessionId finishUiState=$finalUiState pendingFinish=$finalPendingFinish backgroundFinalFlush=true"
         )
     }
 
@@ -608,68 +626,107 @@ class TelemetryOrchestrator(
     }
 
     suspend fun flushNow(now: Instant = kotlinx.datetime.Clock.System.now()) {
+        flushNowForState(state.value, now)
+    }
+
+    private suspend fun flushNowForState(
+        current: TripRuntimeState,
+        now: Instant = kotlinx.datetime.Clock.System.now(),
+    ) {
         flushMutex.withLock {
-            Log.d("TelemetryTrip", "flushNow(): entered sessionId=${state.value.sessionId}")
-            val current = state.value
-            val sessionId = current.sessionId ?: return
-
-            val batch = batchBuilder.flush(
-                deviceId = deviceIdProvider(),
-                driverId = driverIdProvider(),
-                sessionId = sessionId,
-                trackingMode = current.trackingMode,
-                transportMode = when (current.trackingMode) {
-                    TrackingMode.DAY_MONITORING -> "car"
-                    else -> transportModeProvider()
-                },
-                latestDeviceState = latestDeviceState,
-                latestNetworkState = latestNetworkState,
-                headingSummary = latestHeading,
-                activitySummary = latestActivity,
-                thresholds = thresholdResolver.getEffectiveThresholds(),
-                now = now,
-            )
-
-            if (batch == null) {
-                Log.d("TelemetryTrip", "flushNow(): no batch produced sessionId=$sessionId")
-                return
-            }
-
-
-            val frames = batch.frames
-
-            if (frames.isEmpty()) {
-                Log.d(
-                    "TelemetryTrip",
-                    "batch stats: batchSeq=${batch.batchSeq} frames=0 events=${batch.events.size}"
-                )
-            } else {
-                val maxLong = frames.maxOf { abs(it.motionVector?.aLongG ?: 0.0) }
-                val maxLat = frames.maxOf { abs(it.motionVector?.aLatG ?: 0.0) }
-                val maxVert = frames.maxOf { abs(it.motionVector?.aVertG ?: 0.0) }
-
-                Log.d(
-                    "TelemetryTrip",
-                    "batch stats: batchSeq=${batch.batchSeq} maxLong=%.3f maxLat=%.3f maxVert=%.3f frames=${frames.size} events=${batch.events.size}"
-                        .format(maxLong, maxLat, maxVert)
-                )
-            }
-
-            tripMetricsAccumulator.addEvents(batch.events)
-
-            Log.d(
-                "TelemetryTrip",
-                "trip metrics accumulator: brake=${tripMetricsAccumulator.brake.count} accel=${tripMetricsAccumulator.accel.count} road=${tripMetricsAccumulator.road.count} turn=${tripMetricsAccumulator.turn.count}"
-            )
-
-            Log.d(
-                "TelemetryTrip",
-                "flushNow(): enqueue batch sessionId=${batch.sessionId} batchId=${batch.batchId} batchSeq=${batch.batchSeq} frames=${batch.frames.size} events=${batch.events.size} motionActivity=${batch.motionActivitySummary != null} activityContext=${batch.activityContextSummary != null} pedometer=${batch.pedometerSummary != null} altimeter=${batch.altimeterSummary != null} screen=${batch.screenInteractionContextSummary != null}"
-            )
-
-            batchEnqueuer.enqueue(batch)
+            flushBatchLocked(current = current, now = now, trigger = "forced")
         }
     }
+
+    private suspend fun flushIfNeededForState(
+        current: TripRuntimeState,
+        now: Instant,
+    ) {
+        flushMutex.withLock {
+            if (!batchBuilder.shouldFlush(now)) {
+                return@withLock
+            }
+
+            Log.d(
+                "TelemetryTrip",
+                "onCanonicalFrameTick(): shouldFlush=true sessionId=${current.sessionId} now=$now"
+            )
+
+            flushBatchLocked(current = current, now = now, trigger = "policy")
+        }
+    }
+
+    /**
+     * Must only be called while [flushMutex] is held.
+     * This keeps policy check + flush atomic relative to forced/final flushes.
+     */
+    private suspend fun flushBatchLocked(
+        current: TripRuntimeState,
+        now: Instant,
+        trigger: String,
+    ) {
+        Log.d(
+            "TelemetryTrip",
+            "flushNow(): entered sessionId=${current.sessionId} trigger=$trigger"
+        )
+        val sessionId = current.sessionId ?: return
+
+        val batch = batchBuilder.flush(
+            deviceId = deviceIdProvider(),
+            driverId = driverIdProvider(),
+            sessionId = sessionId,
+            trackingMode = current.trackingMode,
+            transportMode = when (current.trackingMode) {
+                TrackingMode.DAY_MONITORING -> "car"
+                else -> transportModeProvider()
+            },
+            latestDeviceState = latestDeviceState,
+            latestNetworkState = latestNetworkState,
+            headingSummary = latestHeading,
+            activitySummary = latestActivity,
+            thresholds = thresholdResolver.getEffectiveThresholds(),
+            now = now,
+        )
+
+        if (batch == null) {
+            Log.d("TelemetryTrip", "flushNow(): no batch produced sessionId=$sessionId")
+            return
+        }
+
+        val frames = batch.frames
+
+        if (frames.isEmpty()) {
+            Log.d(
+                "TelemetryTrip",
+                "batch stats: batchSeq=${batch.batchSeq} frames=0 events=${batch.events.size}"
+            )
+        } else {
+            val maxLong = frames.maxOf { abs(it.motionVector?.aLongG ?: 0.0) }
+            val maxLat = frames.maxOf { abs(it.motionVector?.aLatG ?: 0.0) }
+            val maxVert = frames.maxOf { abs(it.motionVector?.aVertG ?: 0.0) }
+
+            Log.d(
+                "TelemetryTrip",
+                "batch stats: batchSeq=${batch.batchSeq} maxLong=%.3f maxLat=%.3f maxVert=%.3f frames=${frames.size} events=${batch.events.size}"
+                    .format(maxLong, maxLat, maxVert)
+            )
+        }
+
+        tripMetricsAccumulator.addEvents(batch.events)
+
+        Log.d(
+            "TelemetryTrip",
+            "trip metrics accumulator: brake=${tripMetricsAccumulator.brake.count} accel=${tripMetricsAccumulator.accel.count} road=${tripMetricsAccumulator.road.count} turn=${tripMetricsAccumulator.turn.count}"
+        )
+
+        Log.d(
+            "TelemetryTrip",
+            "flushNow(): enqueue batch sessionId=${batch.sessionId} batchId=${batch.batchId} batchSeq=${batch.batchSeq} frames=${batch.frames.size} events=${batch.events.size} motionActivity=${batch.motionActivitySummary != null} activityContext=${batch.activityContextSummary != null} pedometer=${batch.pedometerSummary != null} altimeter=${batch.altimeterSummary != null} screen=${batch.screenInteractionContextSummary != null}"
+        )
+
+        batchEnqueuer.enqueue(batch)
+    }
+
 
     suspend fun recordActivitySample(sample: ActivitySample) {
         latestActivity = sample
@@ -756,18 +813,22 @@ class TelemetryOrchestrator(
         collectionJob = scope.launch {
             accelerometerSource.samples.onEach { sample ->
                 latestAccel = latestAccel.merge(sample)
-                onSensorTick(sample.timestamp)
+
+                // The accelerometer stream is the only canonical TelemetryFrame clock.
+                // Gyro/location callbacks only refresh their latest snapshots.
+                if (shouldEmitCanonicalFrame(sample.timestamp)) {
+                    onCanonicalFrameTick(sample.timestamp)
+                }
             }.launchIn(this)
 
             gyroscopeSource.samples.onEach { sample ->
                 latestGyro = latestGyro.merge(sample)
-                onSensorTick(sample.timestamp)
             }.launchIn(this)
 
             locationSource.fixes.onEach { fix ->
                 updateDistance(fix)
                 latestLocation = fix
-                onSensorTick(fix.timestamp)
+                updateRuntimeLocationState(fix)
             }.launchIn(this)
 
             headingSource?.samples?.onEach { sample ->
@@ -795,11 +856,22 @@ class TelemetryOrchestrator(
         }
     }
 
-    private suspend fun onSensorTick(now: Instant) {
-//        Log.d(
-//            "TelemetryTrip",
-//            "onSensorTick(): sessionId=${state.value.sessionId} hasLocation=${latestLocation != null} hasAccel=${latestAccel != null} hasGyro=${latestGyro != null}"
-//        )
+    private fun shouldEmitCanonicalFrame(timestamp: Instant): Boolean {
+        val nowMs = timestamp.toEpochMilliseconds()
+        val previousMs = lastCanonicalFrameAtMs
+
+        if (previousMs != null) {
+            val elapsedMs = nowMs - previousMs
+            if (elapsedMs in 0 until CANONICAL_FRAME_PERIOD_MS) {
+                return false
+            }
+        }
+
+        lastCanonicalFrameAtMs = nowMs
+        return true
+    }
+
+    private suspend fun onCanonicalFrameTick(now: Instant) {
         val current = state.value
         if (current.telemetryMode != TelemetryMode.COLLECTING) return
 
@@ -832,10 +904,6 @@ class TelemetryOrchestrator(
         DashcamTelemetrySessionSnapshotStore.recordFrame(
             frame,
         )
-//        Log.d(
-//            "TelemetryTrip",
-//            "onSensorTick(): frame added sessionId=${state.value.sessionId}"
-//        )
 
         val updated = state.value.copy(
             lastSampleAt = now,
@@ -845,17 +913,19 @@ class TelemetryOrchestrator(
         mutableState.emit(updated)
         runtimeStateStore.save(updated)
 
-        if (batchBuilder.shouldFlush(now)) {
-            Log.d(
-                "TelemetryTrip",
-                "onSensorTick(): shouldFlush=true sessionId=${current.sessionId} now=$now"
-            )
-//            Log.d(
-//                "TelemetryTrip",
-//                "onSensorTick(): shouldFlush=true sessionId=${current.sessionId}"
-//            )
-            flushNow(now)
-        }
+        flushIfNeededForState(current = current, now = now)
+    }
+
+    private suspend fun updateRuntimeLocationState(fix: LocationFix) {
+        val current = state.value
+        if (current.telemetryMode != TelemetryMode.COLLECTING) return
+
+        val updated = current.copy(
+            lastLocationAt = fix.timestamp,
+            currentSpeedMS = fix.speedMS,
+        )
+        mutableState.emit(updated)
+        runtimeStateStore.save(updated)
     }
 
     private fun updateDistance(fix: LocationFix) {
@@ -1024,6 +1094,7 @@ private fun buildClientTripMetrics(
     )
 }
 
+private const val CANONICAL_FRAME_PERIOD_MS = 20L // 50 Hz maximum
 private const val MAX_RESTORE_SESSION_AGE_SEC = 60 * 60.0
 
 private fun TrackingMode.toWireValue(): String = when (this) {

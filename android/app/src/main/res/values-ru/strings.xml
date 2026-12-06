@@ -495,6 +495,9 @@
     <string name="guide_rating_smoothness">Плавность</string>
     <string name="guide_rating_speed">Скорость</string>
 
+    <string name="trip_report_final_calculation_progress">Идёт итоговый расчёт — %1$d%% выполнено</string>
+    <string name="trip_report_calculation_completed">Расчёт завершён</string>
+
 
 
 </resources>

@@ -18,8 +18,10 @@ import com.alex.android_telemetry.telemetry.trips.api.OkHttpTripApi
 import com.alex.android_telemetry.telemetry.trips.finish.FinishRetryScheduler
 import com.alex.android_telemetry.telemetry.trips.storage.PendingTripFinishStore
 import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryStatsStore
+import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryDrainPriorityStore
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import com.alex.android_telemetry.telemetry.trips.api.FallbackTripApi
 import com.alex.android_telemetry.telemetry.trips.api.TripApi
 import com.alex.android_telemetry.telemetry.domain.PendingTelemetryBatchesReader
@@ -30,6 +32,8 @@ class TelemetryDeliveryGraph(
     val tripApi: TripApi,
 ) {
     companion object {
+        private const val DRAIN_SERVER_CHECK_INTERVAL_MS = 2_000L
+
         fun from(context: Context): TelemetryDeliveryGraph {
             val db = TelemetryDatabase.get(context)
             val dao = db.telemetryOutboxDao()
@@ -40,7 +44,12 @@ class TelemetryDeliveryGraph(
             val retryDecider = TelemetryRetryDecider(policy)
             val backoff = TelemetryBackoffCalculator(policy)
 
-            val okHttpClient = OkHttpClient()
+            val okHttpClient = OkHttpClient.Builder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(3, TimeUnit.SECONDS)
+                .writeTimeout(5, TimeUnit.SECONDS)
+                .callTimeout(5, TimeUnit.SECONDS)
+                .build()
 
             val json = Json {
                 ignoreUnknownKeys = true
@@ -79,11 +88,18 @@ class TelemetryDeliveryGraph(
             val runtimeStateStore =
                 com.alex.android_telemetry.telemetry.runtime.PersistentTripRuntimeStateStore(context)
             val finishRetryScheduler = FinishRetryScheduler(context)
+            val deliveryScheduler = TelemetryDeliveryScheduler(context)
+            val deliveryDrainPriorityStore = TripDeliveryDrainPriorityStore(context, json)
+
+            lateinit var tripRepository: TripRepository
 
             val deliveryFinishRetryHook = DeliveryFinishRetryHook(
                 pendingStore = pendingTripFinishStore,
                 statsStore = tripDeliveryStatsStore,
                 retryScheduler = finishRetryScheduler,
+                finishImmediately = { sessionId ->
+                    tripRepository.retryPendingFinishForSession(sessionId)
+                },
             )
 
             val euTripApi = OkHttpTripApi(
@@ -117,9 +133,10 @@ class TelemetryDeliveryGraph(
                         return repository.countUndeliveredForSession(sessionId)
                     }
                 },
+                deliveryDrainPriorityStore = deliveryDrainPriorityStore,
             )
 
-            val tripRepository = TripRepository(
+            tripRepository = TripRepository(
                 tripApi = tripApi,
                 tripFinishManager = tripFinishManager,
             )
@@ -154,7 +171,7 @@ class TelemetryDeliveryGraph(
                 backoffCalculator = backoff,
                 policy = policy,
                 authManager = authManager,
-                getPrioritySessionIds = {
+                getPrioritySnapshot = {
                     val restored = runtimeStateStore.restore()
 
                     val activeSessionId =
@@ -169,17 +186,84 @@ class TelemetryDeliveryGraph(
                     val pendingSessions =
                         pendingTripFinishStore.getAll().map { it.sessionId }
 
+                    val blockingDrainSessions = mutableSetOf<String>()
+                    val nowMs = System.currentTimeMillis()
+
+                    for (item in deliveryDrainPriorityStore.getAll()) {
+                        val localPending = repository.countUndeliveredForSession(item.sessionId)
+                        val deliveredBatches = tripDeliveryStatsStore.getDeliveredBatches(item.sessionId)
+
+                        if (localPending > 0) {
+                            blockingDrainSessions += item.sessionId
+
+                            Log.d(
+                                "TelemetryDelivery",
+                                "drain priority retained sessionId=${item.sessionId} localPending=$localPending delivered=$deliveredBatches",
+                            )
+                            continue
+                        }
+
+                        val checkDue =
+                            nowMs - item.lastServerCheckAtEpochMs >= DRAIN_SERVER_CHECK_INTERVAL_MS
+
+                        if (!checkDue) {
+                            blockingDrainSessions += item.sessionId
+                            continue
+                        }
+
+                        deliveryDrainPriorityStore.markServerCheck(
+                            sessionId = item.sessionId,
+                            checkedAtEpochMs = nowMs,
+                        )
+
+                        val report = runCatching {
+                            tripApi.fetchTripReport(
+                                deviceId = item.deviceId,
+                                sessionId = item.sessionId,
+                                driverId = item.driverId,
+                            )
+                        }.onFailure { error ->
+                            Log.w(
+                                "TelemetryDelivery",
+                                "drain server catch-up check failed sessionId=${item.sessionId} error=${error.message}",
+                                error,
+                            )
+                        }.getOrNull()
+
+                        val serverBatches = report?.batchesCount ?: -1
+                        val serverCaughtUp =
+                            report != null && serverBatches >= deliveredBatches
+
+                        Log.d(
+                            "TelemetryDelivery",
+                            "drain server catch-up check sessionId=${item.sessionId} localPending=$localPending delivered=$deliveredBatches serverBatches=$serverBatches caughtUp=$serverCaughtUp",
+                        )
+
+                        if (serverCaughtUp) {
+                            deliveryDrainPriorityStore.remove(item.sessionId)
+                        } else {
+                            blockingDrainSessions += item.sessionId
+                        }
+                    }
+
                     val result = buildSet {
                         activeSessionId?.let { add(it) }
                         addAll(pendingSessions)
+                        addAll(blockingDrainSessions)
                     }
 
                     Log.d(
                         "TelemetryDelivery",
-                        "prioritySessions resolved active=$activeSessionId pending=$pendingSessions result=$result"
+                        "prioritySessions resolved active=$activeSessionId pending=$pendingSessions drain=$blockingDrainSessions result=$result",
                     )
 
-                    result
+                    DeliveryPrioritySnapshot(
+                        prioritySessionIds = result,
+                        blockingPrioritySessionIds = blockingDrainSessions,
+                    )
+                },
+                onBlockingPriorityIdle = {
+                    deliveryScheduler.scheduleDrainRecheck()
                 },
                 onBatchDelivered = { sessionId, route ->
                     deliveryFinishRetryHook.onBatchDelivered(

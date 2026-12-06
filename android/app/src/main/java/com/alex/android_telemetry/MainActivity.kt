@@ -20,6 +20,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +66,10 @@ import androidx.core.content.ContextCompat
 import android.content.Context
 import com.alex.android_telemetry.core.localization.AppLanguageStore
 import com.alex.android_telemetry.ui.guide.DriveTelemetryGuideScreen
+import com.alex.android_telemetry.telemetry.domain.FinishReason
+import com.alex.android_telemetry.telemetry.domain.model.TripFinishUiState
+import com.alex.android_telemetry.telemetry.trips.finish.TripFinishReportBus
+import com.alex.android_telemetry.telemetry.trips.api.TripReportDto
 
 
 
@@ -124,12 +129,42 @@ class MainActivity : ComponentActivity() {
                     mutableStateOf(false)
                 }
 
+                var reportToOpen by remember { mutableStateOf<TripReportDto?>(null) }
+
+                LaunchedEffect(state.finishUiState, state.lastTripReport?.sessionId) {
+                    val report = state.lastTripReport
+                    val hasServerReport = state.finishUiState == TripFinishUiState.FINISHED_WITH_REPORT
+
+                    if (hasServerReport && report != null && reportToOpen?.sessionId != report.sessionId) {
+                        Log.d("UI", "auto-open server trip report sessionId=${report.sessionId} finishUiState=${state.finishUiState}")
+                        reportToOpen = report
+                        showTripsArchive = true
+                    } else if (state.finishUiState == TripFinishUiState.FINISH_QUEUED && report != null) {
+                        Log.d("UI", "skip auto-open queued trip report sessionId=${report.sessionId} finishUiState=${state.finishUiState}")
+                    }
+                }
+
+                LaunchedEffect(Unit) {
+                    TripFinishReportBus.reports.collect { report ->
+                        Log.d("UI", "auto-open delivered trip report from bus sessionId=${report.sessionId}")
+                        reportToOpen = report
+                        showTripsArchive = true
+                    }
+                }
+
                 if (showTripsArchive) {
                     TripsArchiveScreen(
                         tripApi = graph.tripApi,
                         deviceId = graph.deviceIdProvider.get(),
                         driverId = graph.driverRepository.getCurrentDriverId().orEmpty(),
-                        onBack = { showTripsArchive = false },
+                        initialReport = reportToOpen,
+                        undeliveredBatchCountProvider = graph.undeliveredBatchCountProvider,
+                        deliveredBatchCountProvider = graph.deliveredBatchCountProvider,
+                        onTripDeliveryCaughtUp = graph.onTripDeliveryCaughtUp,
+                        onBack = {
+                            showTripsArchive = false
+                            reportToOpen = null
+                        },
                     )
                     return@Android_TelemetryTheme
                 }
@@ -290,7 +325,7 @@ class MainActivity : ComponentActivity() {
                             Log.d("UI", "HOME STOP BUTTON CLICKED")
                             scope.launch {
                                 try {
-                                    graph.facade.stopTrip()
+                                    serviceStarter.stopTrip(FinishReason.MANUAL_STOP)
                                     Log.d("UI", "home stopTrip() invoked")
                                 } catch (t: Throwable) {
                                     Log.e("UI", "home stopTrip() FAILED", t)
@@ -301,6 +336,7 @@ class MainActivity : ComponentActivity() {
                             showDriveTelemetryGuide = true
                         },
                         onOpenTripsArchive = {
+                            reportToOpen = null
                             showTripsArchive = true
                         },
                         onOpenVideoArchive = {
@@ -559,7 +595,7 @@ class MainActivity : ComponentActivity() {
                         Log.d("UI", "STOP BUTTON CLICKED")
                         scope.launch {
                             try {
-                                graph.facade.stopTrip()
+                                serviceStarter.stopTrip(FinishReason.MANUAL_STOP)
                                 Log.d("UI", "stopTrip() invoked")
                             } catch (t: Throwable) {
                                 Log.e("UI", "stopTrip() FAILED", t)
@@ -567,6 +603,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onOpenTripsArchive = {
+                        reportToOpen = null
                         showTripsArchive = true
                     },
 
@@ -597,7 +634,10 @@ class MainActivity : ComponentActivity() {
                 add(Manifest.permission.CAMERA)
                 add(Manifest.permission.RECORD_AUDIO)
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (
+                    BuildConfig.USES_GMS_ACTIVITY_RECOGNITION &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ) {
                     add(Manifest.permission.ACTIVITY_RECOGNITION)
                 }
 

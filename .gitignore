@@ -19,3 +19,12 @@ DerivedData/
 # Optional dependency directories
 Pods/
 
+
+# Local Android signing and build artifacts
+**/keystore/
+*.jks
+*.keystore
+*.aab
+*.apk
+*.p12
+*.backup*

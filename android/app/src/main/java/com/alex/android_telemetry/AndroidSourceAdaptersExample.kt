@@ -18,7 +18,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 /**
  * Не production implementation.
  * Это пример формы Android adapters, куда потом подключаются
- * SensorManager, FusedLocationProviderClient, BroadcastReceiver и т.д.
+ * SensorManager, platform location/activity adapters, BroadcastReceiver и т.д.
  */
 class StubAccelerometerSource : AccelerometerSource {
     private val mutable = MutableSharedFlow<ImuSample>(extraBufferCapacity = 32)

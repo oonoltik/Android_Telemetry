@@ -51,6 +51,25 @@ class TelemetryDeliveryScheduler(
         )
     }
 
+
+    fun scheduleDrainRecheck(delayMs: Long = 3_000L) {
+        val request = OneTimeWorkRequestBuilder<TelemetryDeliveryWorker>()
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            )
+            .build()
+
+        Log.d(
+            "TelemetryDelivery",
+            "scheduleDrainRecheck() workId=${request.id} delayMs=$delayMs"
+        )
+
+        WorkManager.getInstance(context).enqueue(request)
+    }
+
     fun schedulePeriodic() {
         Log.d("TelemetryDelivery", "schedulePeriodic()")
 

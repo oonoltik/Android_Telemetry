@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.alex.android_telemetry.telemetry.delivery.TelemetryDeliveryGraph
+import com.alex.android_telemetry.telemetry.trips.finish.TripFinishReportBus
 
 class FinishRetryWorker(
     appContext: Context,
@@ -16,7 +17,14 @@ class FinishRetryWorker(
             Log.d("TelemetryTrip", "FinishRetryWorker started")
 
             val graph = TelemetryDeliveryGraph.from(applicationContext)
-            graph.tripRepository.retryPendingFinishes()
+            val reports = graph.tripRepository.retryPendingFinishes()
+            reports.forEach { report ->
+                Log.d(
+                    "TelemetryTrip",
+                    "FinishRetryWorker emitting pending finish report sessionId=${report.sessionId}"
+                )
+                TripFinishReportBus.emit(report)
+            }
 
             Result.success()
         }.getOrElse {

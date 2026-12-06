@@ -8,6 +8,11 @@ import com.alex.android_telemetry.telemetry.delivery.api.TelemetryDeliveryApi
 import com.alex.android_telemetry.telemetry.ingest.repository.TelemetryOutboxRepository
 import kotlinx.datetime.Clock
 
+data class DeliveryPrioritySnapshot(
+    val prioritySessionIds: Set<String> = emptySet(),
+    val blockingPrioritySessionIds: Set<String> = emptySet(),
+)
+
 class TelemetryDeliveryProcessor(
     private val repository: TelemetryOutboxRepository,
     private val api: TelemetryDeliveryApi,
@@ -17,7 +22,8 @@ class TelemetryDeliveryProcessor(
     private val authManager: TelemetryAuthManager,
     private val onBatchDelivered: suspend (sessionId: String, route: DeliveryRoute) -> Unit,
     private val clock: Clock = Clock.System,
-    private val getPrioritySessionIds: suspend () -> Set<String>,
+    private val getPrioritySnapshot: suspend () -> DeliveryPrioritySnapshot,
+    private val onBlockingPriorityIdle: () -> Unit = {},
 ) {
     suspend fun runOnce(): DeliveryRunResult {
         val now = clock.now().toEpochMilliseconds()
@@ -29,14 +35,28 @@ class TelemetryDeliveryProcessor(
         val pendingCount = repository.countReadyForDelivery(now)
         Log.d("TelemetryDelivery", "runOnce(): readyForDelivery=$pendingCount")
 
-        val prioritySessionIds = getPrioritySessionIds()
+        val prioritySnapshot = getPrioritySnapshot()
+        val prioritySessionIds = prioritySnapshot.prioritySessionIds
+        val blockingPrioritySessionIds = prioritySnapshot.blockingPrioritySessionIds
+
         val items = repository.claimNextForDelivery(
             limit = policy.maxBatchCountPerRun,
             prioritySessionIds = prioritySessionIds,
+            pauseNormalQueueOnPriorityMiss = blockingPrioritySessionIds.isNotEmpty(),
         )
-        Log.d("TelemetryDelivery", "runOnce(): prioritySessionIds=$prioritySessionIds")
+        Log.d(
+            "TelemetryDelivery",
+            "runOnce(): prioritySessionIds=$prioritySessionIds blockingPrioritySessionIds=$blockingPrioritySessionIds"
+        )
 
         if (items.isEmpty()) {
+            if (blockingPrioritySessionIds.isNotEmpty()) {
+                Log.d(
+                    "TelemetryDelivery",
+                    "runOnce(): blocking priority idle sessions=$blockingPrioritySessionIds -> schedule drain recheck"
+                )
+                onBlockingPriorityIdle()
+            }
             Log.d("TelemetryDelivery", "runOnce(): idle, nothing to deliver")
             return DeliveryRunResult.Idle
         }

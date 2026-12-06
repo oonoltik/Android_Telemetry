@@ -1,4 +1,4 @@
-plugins {
+﻿plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
@@ -24,9 +24,16 @@ android {
         applicationId = "com.alex.android_telemetry"
         minSdk = 24
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 10
+        versionName = "1.10"
 
+
+
+        // Google Play 16 KB page size mitigation:
+        // publish only 64-bit native libraries in release bundle.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField(
@@ -36,9 +43,48 @@ android {
         )
     }
 
+    flavorDimensions += "platform"
+
+    productFlavors {
+        create("gms") {
+            dimension = "platform"
+            buildConfigField("boolean", "USES_GMS_ACTIVITY_RECOGNITION", "true")
+            buildConfigField("String", "PLATFORM_SERVICES", "\"gms\"")
+        }
+        create("aosp") {
+            dimension = "platform"
+            applicationIdSuffix = ".aosp"
+            versionNameSuffix = "-aosp"
+            buildConfigField("boolean", "USES_GMS_ACTIVITY_RECOGNITION", "false")
+            buildConfigField("String", "PLATFORM_SERVICES", "\"aosp\"")
+        }
+    }
+
     buildTypes {
         release {
+            // Keep the existing Google Play / normal release behavior unchanged.
             isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+
+        create("oemRelease") {
+            // Dedicated protected build for OEM/AOSP engineering tests.
+            // This does NOT change the existing "release" build type used by GMS/Google Play.
+            initWith(getByName("release"))
+
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+
+            // Engineering-test signing only. The APK is installable directly on the IDH device.
+            // Do not use this signing setup for production distribution.
+            signingConfig = signingConfigs.getByName("debug")
+
+            matchingFallbacks += listOf("release")
+
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -70,7 +116,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.datetime)
-    implementation(libs.play.services.location)
+    "gmsImplementation"(libs.play.services.location)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

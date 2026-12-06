@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.alex.android_telemetry.telemetry.trips.finish.TripFinishReportBus
 
 class TelemetryDeliveryWorker(
     appContext: Context,
@@ -33,7 +34,7 @@ class TelemetryDeliveryWorker(
                             "Worker idle workId=$id loop=$loopIndex deliveredTotal=$deliveredTotal result=$result"
                         )
 
-                        graph.tripRepository.retryPendingFinishes()
+                        emitPendingFinishReports(graph)
 
                         android.util.Log.d(
                             "TelemetryWorker",
@@ -59,7 +60,7 @@ class TelemetryDeliveryWorker(
                 }
             }
 
-            graph.tripRepository.retryPendingFinishes()
+            emitPendingFinishReports(graph)
 
             Log.d(
                 "TelemetryDelivery",
@@ -82,7 +83,18 @@ class TelemetryDeliveryWorker(
         }
     }
 
+    private suspend fun emitPendingFinishReports(graph: TelemetryDeliveryGraph) {
+        val reports = graph.tripRepository.retryPendingFinishes()
+        reports.forEach { report ->
+            Log.d(
+                "TelemetryDelivery",
+                "Worker emitting pending finish report sessionId=${report.sessionId}"
+            )
+            TripFinishReportBus.emit(report)
+        }
+    }
+
     private companion object {
-        const val MAX_RUN_LOOPS = 10
+        const val MAX_RUN_LOOPS = 100
     }
 }

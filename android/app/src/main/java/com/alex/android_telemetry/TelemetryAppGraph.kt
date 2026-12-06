@@ -50,12 +50,12 @@ import com.alex.android_telemetry.telemetry.runtime.TelemetryOrchestrator
 import com.alex.android_telemetry.telemetry.service.TelemetryServiceStarter
 import com.alex.android_telemetry.telemetry.domain.FinishReason
 import com.alex.android_telemetry.telemetry.domain.TransportMode
-import com.google.android.gms.location.LocationServices
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import com.alex.android_telemetry.telemetry.trips.api.TripApi
+import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryDrainPriorityStore
 import com.alex.android_telemetry.core.recovery.RecoveryUxStore
 import com.alex.android_telemetry.telemetry.glass.GlassGameApi
 
@@ -72,6 +72,9 @@ class TelemetryAppGraph private constructor(
     val dayMonitoringManager: DayMonitoringManager,
     val recoveryUxStore: RecoveryUxStore,
     val glassGameApi: GlassGameApi,
+    val undeliveredBatchCountProvider: suspend (String) -> Int,
+    val deliveredBatchCountProvider: (String) -> Int,
+    val onTripDeliveryCaughtUp: suspend (String) -> Unit,
 ) {
     companion object {
         @Volatile
@@ -98,6 +101,11 @@ class TelemetryAppGraph private constructor(
                 encodeDefaults = false
                 explicitNulls = false
             }
+
+            val tripDeliveryDrainPriorityStore = TripDeliveryDrainPriorityStore(
+                context = context,
+                json = appJson,
+            )
 
             val okHttpClient = OkHttpClient()
 
@@ -222,7 +230,7 @@ class TelemetryAppGraph private constructor(
                     timestampConverter = timestampConverter,
                 ),
                 locationSource = AndroidLocationSource(
-                    fusedLocationClient = LocationServices.getFusedLocationProviderClient(context),
+                    context = context,
                 ),
                 headingSource = AndroidHeadingSource(
                     sensorManager = sensorManager,
@@ -246,7 +254,8 @@ class TelemetryAppGraph private constructor(
                 batchBuilder = TelemetryBatchBuilder(
                     flushPolicy = BatchFlushPolicy(
                         maxWindowMs = 15_000,
-                        maxFrames = 50,
+                        // One canonical frame stream, max 50 Hz, 15-second window.
+                        maxFrames = 750,
                     ),
                     batchSequenceStore = batchSequenceStore,
                     batchIdGenerator = BatchIdGenerator(),
@@ -300,6 +309,16 @@ class TelemetryAppGraph private constructor(
                 dayMonitoringManager = dayMonitoringManager,
                 recoveryUxStore = recoveryUxStore,
                 glassGameApi = glassGameApi,
+                undeliveredBatchCountProvider = { sessionId ->
+                    repository.countUndeliveredForSession(sessionId)
+                },
+                deliveredBatchCountProvider = { sessionId ->
+                    tripDeliveryStatsStore.getDeliveredBatches(sessionId)
+                },
+                onTripDeliveryCaughtUp = { sessionId ->
+                    tripDeliveryDrainPriorityStore.remove(sessionId)
+                    scheduler.scheduleImmediate()
+                },
             )
         }
     }

@@ -6,6 +6,7 @@ import com.alex.android_telemetry.telemetry.trips.finish.FinishRetryGateway
 import com.alex.android_telemetry.telemetry.trips.storage.PendingTripFinishGateway
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import kotlinx.coroutines.runBlocking
 
 class DeliveryFinishRetryHookTest {
 
@@ -19,9 +20,12 @@ class DeliveryFinishRetryHookTest {
             pendingStore = pending,
             statsStore = stats,
             retryScheduler = scheduler,
+            finishImmediately = { null },
         )
 
-        hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+        runBlocking {
+            hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+        }
 
         assertEquals(1, stats.getDeliveredBatches("session-1"))
         assertEquals(0, scheduler.scheduleCalls)
@@ -39,9 +43,12 @@ class DeliveryFinishRetryHookTest {
             pendingStore = pending,
             statsStore = stats,
             retryScheduler = scheduler,
+            finishImmediately = { null },
         )
 
-        hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+        runBlocking {
+            hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+        }
 
         assertEquals(1, stats.getDeliveredBatches("session-1"))
         assertEquals(1, scheduler.scheduleCalls)
@@ -59,10 +66,13 @@ class DeliveryFinishRetryHookTest {
             pendingStore = pending,
             statsStore = stats,
             retryScheduler = scheduler,
+            finishImmediately = { null },
         )
 
-        hook.onBatchDelivered("session-1", DeliveryRoute.EU)
-        hook.onBatchDelivered("session-1", DeliveryRoute.RU)
+        runBlocking {
+            hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+            hook.onBatchDelivered("session-1", DeliveryRoute.RU)
+        }
 
         assertEquals(2, stats.getDeliveredBatches("session-1"))
         assertEquals(1, scheduler.scheduleCalls)
@@ -81,9 +91,12 @@ class DeliveryFinishRetryHookTest {
             pendingStore = pending,
             statsStore = stats,
             retryScheduler = scheduler,
+            finishImmediately = { null },
         )
 
-        hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+        runBlocking {
+            hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+        }
 
         assertEquals(2, stats.getDeliveredBatches("session-1"))
         assertEquals(0, scheduler.scheduleCalls)
@@ -101,11 +114,14 @@ class DeliveryFinishRetryHookTest {
             pendingStore = pending,
             statsStore = stats,
             retryScheduler = scheduler,
+            finishImmediately = { null },
         )
 
-        hook.onBatchDelivered("session-1", DeliveryRoute.EU)
-        hook.onBatchDelivered("session-1", DeliveryRoute.EU)
-        hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+        runBlocking {
+            hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+            hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+            hook.onBatchDelivered("session-1", DeliveryRoute.EU)
+        }
 
         assertEquals(3, stats.getDeliveredBatches("session-1"))
         assertEquals(1, scheduler.scheduleCalls)

@@ -1,7 +1,7 @@
 package com.alex.android_telemetry.telemetry.delivery
 
 data class TelemetryDeliveryPolicy(
-    val maxBatchCountPerRun: Int = 20,
+    val maxBatchCountPerRun: Int = 1,
     val maxAttempts: Int = 8,
     val baseBackoffMs: Long = 2_000,
     val maxBackoffMs: Long = 15 * 60 * 1000,
