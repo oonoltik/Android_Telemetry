@@ -18,6 +18,7 @@ import com.alex.android_telemetry.telemetry.detectors.RoadAnomalyDetector
 import com.alex.android_telemetry.telemetry.detectors.TelemetryEventDetector
 import com.alex.android_telemetry.telemetry.detectors.TurnEventDetector
 import com.alex.android_telemetry.telemetry.domain.TripRepository
+import com.alex.android_telemetry.telemetry.domain.FinishReason
 import com.alex.android_telemetry.telemetry.domain.model.ActivitySample
 import com.alex.android_telemetry.telemetry.domain.model.DeviceStateSnapshot
 import com.alex.android_telemetry.telemetry.domain.model.HeadingSample
@@ -431,7 +432,7 @@ class TelemetryOrchestrator(
         }
     }
 
-    suspend fun stopTrip(now: Instant = kotlinx.datetime.Clock.System.now()) {
+    suspend fun stopTrip(reason: FinishReason, now: Instant = kotlinx.datetime.Clock.System.now()) {
         Log.d("TelemetryTrip", "stopTrip() CALLED")
 
         manualNonAutomotiveSinceMs = null
@@ -443,8 +444,8 @@ class TelemetryOrchestrator(
         val deviceId = deviceIdProvider()
         val transportMode = transportModeProvider()
 
-        if (sessionId.isNullOrBlank()) {
-            Log.d("TelemetryTrip", "stopTrip(): ignored, no active session")
+        if (sessionId.isNullOrBlank() || current.telemetryMode == TelemetryMode.FINISHING) {
+            Log.d("TelemetryTrip", "stopTrip(): ignored, no active session or already finishing")
             return
         }
 
@@ -457,7 +458,7 @@ class TelemetryOrchestrator(
         mutableState.emit(finishingState)
         runtimeStateStore.save(finishingState)
         com.alex.android_telemetry.telemetry.analytics.OperationalUsage.end()
-        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_stopped", trip = sessionId, kind = current.trackingMode?.name?.lowercase(), durationMs = current.startedAt?.let { (now.toEpochMilliseconds() - it.toEpochMilliseconds()).coerceAtLeast(0L) })
+        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_stopped", trip = sessionId, kind = current.trackingMode?.name?.lowercase(), result = reason.wireValue, durationMs = current.startedAt?.let { (now.toEpochMilliseconds() - it.toEpochMilliseconds()).coerceAtLeast(0L) })
 
         Log.d("TelemetryTrip", "stopTrip(): stopping sensors sessionId=$sessionId")
         accelerometerSource.stop()
@@ -505,7 +506,7 @@ class TelemetryOrchestrator(
                     else -> transportMode
                 },
                 tripDurationSec = tripDurationSec,
-                finishReason = "app_stop",
+                finishReason = reason.wireValue,
                 clientMetrics = clientMetrics,
                 tripSummary = null,
                 tripMetricsRaw = null,
@@ -782,7 +783,7 @@ class TelemetryOrchestrator(
                 "manualAutoFinish(): nonAutomotive=${elapsedSec.toInt()}s speedKmh=%.1f -> stopTrip".format(speedKmh)
             )
 
-            stopTrip(sample.timestamp)
+            stopTrip(FinishReason.AUTO_STOP, sample.timestamp)
         }
     }
 
@@ -967,7 +968,7 @@ class TelemetryFacade(
         mode: TrackingMode = TrackingMode.SINGLE_TRIP,
     ) = orchestrator.startTrip(mode = mode)
 
-    suspend fun stopTrip() = orchestrator.stopTrip()
+    suspend fun stopTrip(reason: FinishReason) = orchestrator.stopTrip(reason)
 
     suspend fun pauseCollection() = orchestrator.pauseCollection()
 

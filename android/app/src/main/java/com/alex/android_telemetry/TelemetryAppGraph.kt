@@ -289,9 +289,9 @@ class TelemetryAppGraph private constructor(
                         transportMode = TransportMode.UNKNOWN,
                     )
                 },
-                onAutoStopRequested = {
+                onAutoStopRequested = { reason ->
                     telemetryServiceStarter.autoStopTrip(
-                        finishReason = FinishReason.UNKNOWN,
+                        finishReason = reason,
                     )
                 },
             )

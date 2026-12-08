@@ -70,7 +70,7 @@ class TelemetryServiceStarter(
         ContextCompat.startForegroundService(context, intent)
     }
 
-    fun autoStopTrip(finishReason: FinishReason = FinishReason.UNKNOWN) {
+    fun autoStopTrip(finishReason: FinishReason) {
         val intent = Intent(context, TelemetryForegroundService::class.java).apply {
             action = TelemetryServiceActions.ACTION_AUTO_STOP_TRIP
             putExtra(TelemetryServiceActions.EXTRA_FINISH_REASON, finishReason.name)

@@ -1,6 +1,7 @@
 package com.alex.android_telemetry.telemetry.daymonitoring
 
 import android.util.Log
+import com.alex.android_telemetry.telemetry.domain.FinishReason
 import com.alex.android_telemetry.sensors.api.ActivityRecognitionSource
 import com.alex.android_telemetry.telemetry.domain.model.ActivitySample
 import com.alex.android_telemetry.telemetry.runtime.TelemetryFacade
@@ -17,7 +18,7 @@ class DayMonitoringManager(
     private val stateStore: DayMonitoringStateStore,
     private val tripGate: ActivityRecognitionTripGate = ActivityRecognitionTripGate(),
     private val onAutoStartRequested: suspend () -> Unit,
-    private val onAutoStopRequested: suspend () -> Unit,
+    private val onAutoStopRequested: suspend (FinishReason) -> Unit,
 ) {
     private var collectionJob: Job? = null
     @Volatile private var transitionRequested = false
@@ -67,7 +68,7 @@ class DayMonitoringManager(
         val currentSessionId = runtime.sessionId
         if (dmState.autoStartedTripActive && currentSessionId != null && dmState.autoStartedSessionId == currentSessionId) {
             transitionRequested = true
-            onAutoStopRequested()
+            onAutoStopRequested(FinishReason.MONITORING_DISABLED)
         } else {
             stateStore.markAutoTripStopped()
             transitionRequested = false
@@ -138,7 +139,7 @@ class DayMonitoringManager(
                         "AUTO_STOP activity=${sample.dominant} confidence=${sample.confidence} sessionId=$currentSessionId"
                     )
                     transitionRequested = true
-                    try { onAutoStopRequested() } catch (e: Exception) {
+                    try { onAutoStopRequested(FinishReason.AUTO_STOP) } catch (e: Exception) {
                         transitionRequested = false
                         Log.e("DayMonitoring", "auto stop request failed", e)
                     }

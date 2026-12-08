@@ -505,7 +505,7 @@ class MainActivity : ComponentActivity() {
                                 val tripActive = state.telemetryMode != TelemetryMode.IDLE
                                 if (tripActive) {
                                     Log.d("DriverLogin", "active trip detected, stopping before login")
-                                    graph.facade.stopTrip()
+                                    graph.facade.stopTrip(FinishReason.ACCOUNT_CHANGED)
                                 }
 
                                 when (val result = graph.driverLoginManager.login(
@@ -545,7 +545,7 @@ class MainActivity : ComponentActivity() {
                                 val tripActive = state.telemetryMode != TelemetryMode.IDLE
                                 if (tripActive) {
                                     Log.d("AccountDelete", "active trip detected, stopping before delete")
-                                    graph.facade.stopTrip()
+                                    graph.facade.stopTrip(FinishReason.ACCOUNT_CHANGED)
                                 }
 
                                 when (val result = graph.accountDeleteManager.delete(

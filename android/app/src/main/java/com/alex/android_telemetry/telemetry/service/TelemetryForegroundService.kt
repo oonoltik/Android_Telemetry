@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.IBinder
 import android.util.Log
+import com.alex.android_telemetry.telemetry.domain.FinishReason
 import com.alex.android_telemetry.TelemetryAppGraph
 import com.alex.android_telemetry.core.di.ServiceLocator
 import com.alex.android_telemetry.core.foreground.ForegroundIds
@@ -40,13 +41,13 @@ class TelemetryForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             TelemetryServiceActions.ACTION_START_TRIP -> handleStartTrip(intent)
-            TelemetryServiceActions.ACTION_STOP_TRIP -> handleStopTrip()
+            TelemetryServiceActions.ACTION_STOP_TRIP -> handleStopTrip(FinishReason.fromIntent(intent.getStringExtra(TelemetryServiceActions.EXTRA_FINISH_REASON)))
             TelemetryServiceActions.ACTION_RECOVER_TRIP -> handleRecoverTrip()
 
             TelemetryServiceActions.ACTION_ENABLE_DAY_MONITORING -> handleEnableDayMonitoring()
             TelemetryServiceActions.ACTION_DISABLE_DAY_MONITORING -> handleDisableDayMonitoring()
             TelemetryServiceActions.ACTION_AUTO_START_TRIP -> handleAutoStartTrip()
-            TelemetryServiceActions.ACTION_AUTO_STOP_TRIP -> handleAutoStopTrip()
+            TelemetryServiceActions.ACTION_AUTO_STOP_TRIP -> handleAutoStopTrip(FinishReason.fromIntent(intent.getStringExtra(TelemetryServiceActions.EXTRA_FINISH_REASON)))
         }
         return START_STICKY
     }
@@ -81,7 +82,7 @@ class TelemetryForegroundService : Service() {
         }
     }
 
-    private fun handleStopTrip() {
+    private fun handleStopTrip(reason: FinishReason) {
         serviceScope.launch {
             startForeground(
                 ForegroundIds.TELEMETRY_NOTIFICATION_ID,
@@ -90,7 +91,7 @@ class TelemetryForegroundService : Service() {
                 )
             )
 
-            appGraph.facade.stopTrip()
+            appGraph.facade.stopTrip(reason)
             appGraph.dayMonitoringManager.markTripStoppedFromService()
             resumeMonitoringOrStop()
         }
@@ -161,7 +162,7 @@ class TelemetryForegroundService : Service() {
         } else stopSelf()
     }
 
-    private fun handleAutoStopTrip() {
+    private fun handleAutoStopTrip(reason: FinishReason) {
         serviceScope.launch {
             if (appGraph.facade.observeState().value.trackingMode != TrackingMode.DAY_MONITORING) {
                 appGraph.dayMonitoringManager.markTripStoppedFromService()
@@ -174,7 +175,7 @@ class TelemetryForegroundService : Service() {
                 )
             )
 
-            appGraph.facade.stopTrip()
+            appGraph.facade.stopTrip(reason)
             appGraph.dayMonitoringManager.markTripStoppedFromService()
 
             Log.d("TelemetryService", "auto trip stopped")

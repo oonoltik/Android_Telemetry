@@ -22,3 +22,6 @@ Usage and video technical analytics default enabled with a visible disable switc
 
 ### Preview click telemetry
 `video_preview_requested` (result `show`/`hide`) is emitted once per button click, independently of `video_preview_opened`/`video_preview_closed` (surface attach/detach) and `video_started`/`video_stopped` (recording). The current UI hides the retained PreviewView with alpha/height; surface attachment is not a measure of visible preview time.
+
+### Trip stop reason
+`trip_stopped.kind` retains tracking mode; `result` records explicit stop reason, also persisted as `/trip/finish.finish_reason`. `auto_stop`: automatic inactivity decision (including a manually started single trip); `manual_stop`: explicit stop action; `monitoring_disabled`: user disables day monitoring during its trip; `account_changed`: login/deletion flow ends active trip. Legacy `app_stop` and null are unknown and must not be retroactively classified.
