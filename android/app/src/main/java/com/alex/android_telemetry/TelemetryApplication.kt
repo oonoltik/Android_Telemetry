@@ -16,6 +16,7 @@ class TelemetryApplication : Application() {
         appContainer = AppContainer(applicationContext = this)
         ServiceLocator.init(appContainer)
         NotificationChannels.create(this)
+        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.initialize(this)
         appContainer.tripRecoveryManager.onAppStarted()
 
         TelemetryDeliveryScheduler(this).scheduleImmediate()

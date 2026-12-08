@@ -2,6 +2,9 @@ package com.alex.android_telemetry.ui.video
 
 import android.content.Context
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import com.alex.android_telemetry.telemetry.analytics.DmsUsageTracker
+import java.util.concurrent.ConcurrentHashMap
 import android.util.Log
 
 import androidx.camera.core.ImageAnalysis
@@ -149,6 +152,9 @@ class DriverMonitoringAnalyzer(
     private val fatigueScoreHoldDurationMs =
         60L * 60L * 1000L
 
+    private data class AlertRef(val ref: DmsUsageTracker.Ref?, val kind: String)
+    private val alertRefs = ConcurrentHashMap<String, AlertRef>()
+
     private val lastVoiceAlertAtByKey =
         mutableMapOf<String, Long>()
 
@@ -210,6 +216,14 @@ class DriverMonitoringAnalyzer(
             status == TextToSpeech.SUCCESS
 
         if (ttsReady) {
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(id: String) { alertRefs[id]?.let { DmsUsageTracker.alert(it.ref, it.kind, "playback_started") } }
+                override fun onDone(id: String) { alertRefs.remove(id)?.let { DmsUsageTracker.alert(it.ref, it.kind, "playback_completed") } }
+                @Deprecated("Deprecated in Android")
+                override fun onError(id: String) { alertRefs.remove(id)?.let { DmsUsageTracker.alert(it.ref, it.kind, "playback_error") } }
+                override fun onError(id: String, errorCode: Int) { onError(id) }
+                override fun onStop(id: String, interrupted: Boolean) { alertRefs.remove(id)?.let { DmsUsageTracker.alert(it.ref, it.kind, "interrupted") } }
+            })
             tts.language =
                 currentTtsLocale()
 
@@ -1053,23 +1067,28 @@ class DriverMonitoringAnalyzer(
         lastVoiceAlertAtByKey[key] =
             now
 
+        val ref = DmsUsageTracker.currentRef()
+        DmsUsageTracker.alert(ref, key, "requested")
         if (!ttsReady) {
+            DmsUsageTracker.alert(ref, key, "tts_unavailable")
             return
         }
 
         tts.language =
             currentTtsLocale()
 
-        tts.speak(
-            text,
-            TextToSpeech.QUEUE_FLUSH,
-            null,
-            "driver_monitoring_${key}_${now}",
-        )
+        val utterance = "driver_monitoring_${key}_${now}"
+        alertRefs[utterance] = AlertRef(ref, key)
+        val result = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utterance)
+        DmsUsageTracker.alert(ref, key, if (result == TextToSpeech.SUCCESS) "accepted" else "tts_error")
+        if (result != TextToSpeech.SUCCESS) alertRefs.remove(utterance)
+        if (alertRefs.size > 64) alertRefs.keys.filter { it != utterance }.take(alertRefs.size - 64).forEach { alertRefs.remove(it) }
+
     }
 
     fun release() {
         detector.close()
+        alertRefs.clear()
         tts.shutdown()
     }
 }

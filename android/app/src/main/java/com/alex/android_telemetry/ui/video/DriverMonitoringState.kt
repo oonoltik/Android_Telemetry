@@ -1,5 +1,6 @@
 package com.alex.android_telemetry.ui.video
 
+import com.alex.android_telemetry.telemetry.analytics.DmsUsageTracker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -50,16 +51,16 @@ object DriverMonitoringStateStore {
     fun updateMode(
         mode: DriverMonitoringMode,
     ) {
-        mutableState.value =
-            mutableState.value.copy(
-                monitoringMode = mode,
-            )
+        mutableState.value = if (mode == DriverMonitoringMode.OFF) DriverMonitoringState() else mutableState.value.copy(monitoringMode = mode)
+        DmsUsageTracker.modeChanged(mode)
     }
 
     fun update(
         state: DriverMonitoringState,
     ) {
-        mutableState.value =
-            state
+        val mode = mutableState.value.monitoringMode
+        if (mode != DriverMonitoringMode.FULL) return
+        mutableState.value = state.copy(monitoringMode = mode)
+        DmsUsageTracker.frame(state)
     }
 }

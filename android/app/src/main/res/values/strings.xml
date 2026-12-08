@@ -503,4 +503,7 @@ Move the glass carefully — the water reacts to motion and may spill. The fish 
     <string name="home_day_monitoring">Automatic trips</string>
     <string name="home_day_monitoring_hint">Detect driving throughout the day</string>
     <string name="home_day_monitoring_permissions">Allow location and physical activity, then turn on automatic trips again.</string>
+    <string name="analytics_title">Usage analytics</string>
+    <string name="analytics_switch">Share usage and driver monitoring statistics</string>
+    <string name="analytics_disclosure">Optional: share feature usage, camera operation, detected fatigue and distraction episodes, and alert playback results linked to your device and trip. No camera images or audio are sent by this analytics feature. Turn off to stop future collection and discard unsent analytics.</string>
 </resources>

@@ -30,6 +30,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import com.alex.android_telemetry.BuildConfig
+import com.alex.android_telemetry.telemetry.analytics.UsageAnalytics
+import com.alex.android_telemetry.telemetry.analytics.DmsUsageTracker
+import android.os.SystemClock
 import com.alex.android_telemetry.telemetry.dashcam.DashcamTelemetrySessionSnapshotStore
 
 data class DashcamRecordingState(
@@ -132,6 +135,16 @@ class DashcamRecordingController(
     private var currentDriverId: String? = null
     private var currentDeviceId: String? = null
     private var recordingStartedAtMs: Long = 0L
+    private var analyticsVideoId: String? = null
+    private var analyticsStartedAt = 0L
+    private var analyticsCamera: String? = null
+    private fun usage(type: String, kind: String? = null, result: String? = null,
+                      durationMs: Long? = null, count: Long? = null, bytes: Long? = null) {
+        UsageAnalytics.record(type, video = analyticsVideoId, trip = currentSessionId,
+            camera = currentCameraType.name.lowercase(), kind = kind, result = result,
+            durationMs = durationMs, count = count, bytes = bytes)
+    }
+
 
 
     private var latestStateCallback: ((DashcamRecordingState) -> Unit)? = null
@@ -159,6 +172,7 @@ class DashcamRecordingController(
     fun attachPreviewSurface(
         surfaceProvider: Preview.SurfaceProvider,
     ) {
+        if (!hasPreviewSurface) usage("video_preview_opened")
         hasPreviewSurface = true
 
         persistentPreview.setSurfaceProvider(
@@ -166,6 +180,7 @@ class DashcamRecordingController(
         )
     }
     fun detachPreviewSurface() {
+        if (hasPreviewSurface) usage("video_preview_closed")
         hasPreviewSurface = false
 
         persistentPreview.setSurfaceProvider(null)
@@ -216,6 +231,9 @@ class DashcamRecordingController(
             return
         }
 
+        if (currentCameraType != cameraType) {
+            UsageAnalytics.record("camera_selected", camera = cameraType.name.lowercase())
+        }
         currentCameraType = cameraType
 
         rebindCameraUseCases()
@@ -253,7 +271,13 @@ class DashcamRecordingController(
             return
         }
 
+        analyticsVideoId = UUID.randomUUID().toString()
+        analyticsStartedAt = 0L
+        analyticsCamera = null
+        UsageAnalytics.record("video_start_requested", video = analyticsVideoId, trip = sessionId, camera = currentCameraType.name.lowercase())
         if (cameraProvider == null || lifecycleOwner == null) {
+            UsageAnalytics.record("video_start_failed", video = analyticsVideoId, trip = sessionId, camera = currentCameraType.name.lowercase(), kind = "camera_not_ready")
+            analyticsVideoId = null
             onStateChanged(
                 DashcamRecordingState(
                     isRecording = false,
@@ -280,9 +304,14 @@ class DashcamRecordingController(
 
         postVideoSessionStart()
 
-        rebindCameraUseCases()
-
-        startSegment()
+        try {
+            rebindCameraUseCases()
+            startSegment()
+        } catch (e: Exception) {
+            usage("video_start_failed", kind = e.javaClass.simpleName)
+            analyticsVideoId = null
+            throw e
+        }
     }
 
     fun markCrashDetected(
@@ -325,6 +354,7 @@ class DashcamRecordingController(
     }
 
     fun stopRecording() {
+        if (analyticsVideoId != null && !userStopRequested) usage("video_stop_requested")
 
         driverMonitoringEnabledForRecording = false
 
@@ -388,6 +418,11 @@ class DashcamRecordingController(
     }
 
     fun release() {
+        if (analyticsVideoId != null) {
+            usage("video_interrupted", kind = "controller_release")
+            DmsUsageTracker.end()
+            analyticsVideoId = null
+        }
         handler.removeCallbacks(segmentRotationRunnable)
 
         activeRecording?.close()
@@ -456,6 +491,19 @@ class DashcamRecordingController(
             ) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
+                        val camera = currentCameraType.name.lowercase()
+                        if (analyticsStartedAt == 0L) {
+                            analyticsStartedAt = SystemClock.elapsedRealtime()
+                            analyticsCamera = camera
+                            usage("video_started", kind = rollingSessionId)
+                            if (camera == "driver") analyticsVideoId?.let { DmsUsageTracker.begin(it, currentSessionId, DriverMonitoringStateStore.state.value.monitoringMode) }
+                        } else if (analyticsCamera != camera) {
+                            usage("camera_switched", kind = analyticsCamera)
+                            DmsUsageTracker.end()
+                            analyticsCamera = camera
+                            if (camera == "driver") analyticsVideoId?.let { DmsUsageTracker.begin(it, currentSessionId, DriverMonitoringStateStore.state.value.monitoringMode) }
+                        }
+                        usage("video_segment_started", count = segmentIndex.toLong())
                         emitState(isRecording = true)
                         scheduleSegmentRotation()
                     }
@@ -487,6 +535,11 @@ class DashcamRecordingController(
                             )
                         }
 
+                        usage("video_segment_finalized", result = if (hadError) "error" else "ok",
+                            kind = if (hadError) event.error.toString() else null,
+                            count = segmentIndex.toLong(), bytes = outputFile?.length(),
+                            durationMs = event.recordingStats.recordedDurationNanos / 1_000_000L)
+                        if (hadError) usage("video_error", kind = event.error.toString())
                         activeRecording = null
                         currentOutputFile = null
 
@@ -558,6 +611,11 @@ class DashcamRecordingController(
 
                             emitState(isRecording = false)
 
+                            DmsUsageTracker.end()
+                            if (analyticsStartedAt > 0) usage("video_stopped", kind = "user_stop", durationMs = SystemClock.elapsedRealtime() - analyticsStartedAt)
+                            else usage("video_start_failed", kind = "stopped_before_start")
+                            analyticsVideoId = null
+                            analyticsStartedAt = 0L
                             postFinalSessionStopAndCameraLog(
                                 stoppedAtMs = System.currentTimeMillis(),
                                 stopReason = "user_stop",
@@ -798,6 +856,7 @@ class DashcamRecordingController(
                 endedAtMs = endedAtMs,
             )
 
+        val linkedSession = currentSessionId
         sessionScope.launch {
             try {
                 sessionApi.stopVideoSession(
@@ -805,7 +864,7 @@ class DashcamRecordingController(
                         video_session_id = session,
                         ended_at = DashcamSessionApi.isoUtc(endedAtMs),
                         stop_reason = stopReason,
-                        final_linked_trip_session_id = currentSessionId,
+                        final_linked_trip_session_id = linkedSession,
                         segments_count = segments.size,
                         total_size_bytes = totalSizeBytes,
                     )
@@ -814,7 +873,7 @@ class DashcamRecordingController(
                 sessionApi.postCameraLog(
                     DashcamCameraLogPayload(
                         video_session_id = session,
-                        linked_trip_session_id = currentSessionId,
+                        linked_trip_session_id = linkedSession,
                         driver_id = driver,
                         device_id = device,
                         started_at = DashcamSessionApi.isoUtc(startedAtMs),
@@ -917,6 +976,7 @@ class DashcamRecordingController(
                 System.currentTimeMillis()
             }
 
+        val linkedSession = currentSessionId
         sessionScope.launch {
             try {
                 sessionApi.startVideoSession(
@@ -925,7 +985,7 @@ class DashcamRecordingController(
                         device_id = device,
                         driver_id = driver,
                         started_at = DashcamSessionApi.isoUtc(startedAtMs),
-                        linked_trip_session_id = currentSessionId,
+                        linked_trip_session_id = linkedSession,
                         trip_source = "dashcam",
                         camera_mode = cameraMode,
                         audio_enabled = true,

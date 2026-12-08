@@ -186,6 +186,7 @@ class MainActivity : ComponentActivity() {
                             showVideoArchive = false
                         },
                         onOpenVideo = { videoId ->
+                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_play_requested")
                             selectedVideoId = videoId
                         },
                     )
@@ -249,6 +250,7 @@ class MainActivity : ComponentActivity() {
                             showSettingsScreen = false
                         },
                         onOpenDriverAccount = {
+                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("account_opened")
                             showSettingsScreen = false
                             showDriverAccount = true
                         },
@@ -305,6 +307,7 @@ class MainActivity : ComponentActivity() {
                         tripApi = graph.tripApi,
                         currentDriverId = graph.driverRepository.getCurrentDriverId(),
                         onStartTrip = {
+                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_start_requested")
                             Log.d("UI", "HOME START BUTTON CLICKED")
                             scope.launch {
                                 try {
@@ -322,6 +325,7 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onStopTrip = {
+                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_stop_requested")
                             Log.d("UI", "HOME STOP BUTTON CLICKED")
                             scope.launch {
                                 try {
@@ -333,6 +337,7 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onDayMonitoringChanged = { enabled ->
+                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("auto_monitoring_requested", result = if (enabled) "enabled" else "disabled")
                             if (enabled && !canEnableDayMonitoring()) {
                                 requestEssentialPermissionsIfNeeded()
                                 android.widget.Toast.makeText(this@MainActivity, R.string.home_day_monitoring_permissions, android.widget.Toast.LENGTH_LONG).show()
@@ -343,18 +348,22 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onOpenDriveTelemetryGuide = {
+                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("guide_opened")
                             showDriveTelemetryGuide = true
                         },
                         onOpenTripsArchive = {
+                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_archive_opened")
                             reportToOpen = null
                             showTripsArchive = true
                         },
                         onOpenVideoArchive = {
+                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_archive_opened")
                             showVideoArchive = true
                         },
                         onOpenVideoMode = {
                         },
                         onOpenSaveFishGame = {
+                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("glass_game_opened")
                             showSaveFishGame = true
                         },
                         onOpenDriverAccount = {
@@ -638,6 +647,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("app_foreground")
         if (::graph.isInitialized && canEnableDayMonitoring() &&
             !graph.driverRepository.getCurrentDriverId().isNullOrBlank() &&
             graph.dayMonitoringManager.isEnabled() &&
@@ -646,6 +656,11 @@ class MainActivity : ComponentActivity() {
             runCatching { TelemetryServiceStarter(applicationContext).enableDayMonitoring() }
                 .onFailure { Log.e("DayMonitoring", "restore monitor failed", it) }
         }
+    }
+
+    override fun onPause() {
+        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("app_background")
+        super.onPause()
     }
 
     private fun canEnableDayMonitoring(): Boolean =

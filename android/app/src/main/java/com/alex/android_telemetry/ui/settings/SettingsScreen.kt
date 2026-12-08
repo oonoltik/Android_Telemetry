@@ -15,6 +15,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
+import com.alex.android_telemetry.telemetry.analytics.UsageAnalytics
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -54,6 +56,7 @@ fun SettingsScreen(
     currentLanguage: AppLanguage,
     onLanguageChanged: (AppLanguage) -> Unit,
 ) {
+    var analyticsEnabled by remember { mutableStateOf(UsageAnalytics.enabled()) }
     var isLanguageMenuExpanded by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
@@ -140,6 +143,18 @@ fun SettingsScreen(
 //
 //        Spacer(Modifier.height(24.dp))
 
+        SettingsSectionTitle(stringResource(R.string.analytics_title))
+        SettingsGroup {
+            Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.analytics_switch), modifier = Modifier.weight(1f), color = TelemetrySwiftColors.TextPrimary)
+                Switch(checked = analyticsEnabled, onCheckedChange = {
+                    UsageAnalytics.setEnabled(it)
+                    analyticsEnabled = UsageAnalytics.enabled()
+                })
+            }
+        }
+        SettingsFootnote(text = stringResource(R.string.analytics_disclosure))
+        Spacer(Modifier.height(24.dp))
         SettingsSectionTitle(stringResource(R.string.settings_data))
 
         SettingsGroup {
