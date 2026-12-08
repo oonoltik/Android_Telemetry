@@ -68,4 +68,18 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(r['feature_devices']['repeat_trips'],1)
         self.assertEqual(r['foreground_ms'],6000)
 
+    def test_preview_clicks_separate_from_surface_and_recording(self):
+        rows = [event(event_type='video_preview_requested', result=x) for x in ('show','hide','show','hide')]
+        rows += [event(event_type=x) for x in ('video_preview_opened','video_preview_closed','video_started','video_stopped')]
+        store_batch(self.db,'dev1',rows)
+        store_batch(self.db,'dev1',rows)
+        s=summary(self.db,0)
+        counts={(r['event_type'],r['result']):r['events'] for r in s['events']}
+        self.assertEqual(counts['video_preview_requested','show'],2)
+        self.assertEqual(counts['video_preview_requested','hide'],2)
+        self.assertEqual(counts['video_preview_opened',None],1)
+        self.assertEqual(counts['video_preview_closed',None],1)
+        self.assertEqual(counts['video_started',None],1)
+        self.assertEqual(counts['video_stopped',None],1)
+
 if __name__=='__main__': unittest.main()

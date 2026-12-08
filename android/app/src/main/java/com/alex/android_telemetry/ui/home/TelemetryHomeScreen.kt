@@ -617,7 +617,9 @@ fun TelemetryHomeScreen(
                     }
                 },
                 onTogglePreview = {
-                    showCameraPreview = !showCameraPreview
+                    val requested = !showCameraPreview
+                    dashcamController.recordPreviewRequest(requested)
+                    showCameraPreview = requested
                 },
                 onSelectRoadCamera = {
                     useFrontCamera = false

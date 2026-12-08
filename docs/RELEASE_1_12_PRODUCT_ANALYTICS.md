@@ -19,3 +19,6 @@ Acceptance: test road/driver and camera switching; failed start; manual/auto tri
 
 ## Scope update, 2026-12-08
 Usage and video technical analytics default enabled with a visible disable switch, honoring previously stored choices. DMS records detector rising-edge triggers and operational coverage/alert outcomes, not images, audio, facial measurements or episode durations. DMS events do not include explicit trip/video IDs; device authentication still makes them potentially linkable. Review regional lawful basis, notice and Play Data safety before public release; approval alone does not establish compliance.
+
+### Preview click telemetry
+`video_preview_requested` (result `show`/`hide`) is emitted once per button click, independently of `video_preview_opened`/`video_preview_closed` (surface attach/detach) and `video_started`/`video_stopped` (recording). The current UI hides the retained PreviewView with alpha/height; surface attachment is not a measure of visible preview time.

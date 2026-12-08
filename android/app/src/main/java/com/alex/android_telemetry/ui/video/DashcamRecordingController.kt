@@ -169,6 +169,11 @@ class DashcamRecordingController(
         return activeRecording != null
     }
 
+    /** User action, independent of surface lifecycle and CameraX recording callbacks. */
+    fun recordPreviewRequest(show: Boolean) {
+        usage("video_preview_requested", result = if (show) "show" else "hide")
+    }
+
     fun attachPreviewSurface(
         surfaceProvider: Preview.SurfaceProvider,
     ) {
