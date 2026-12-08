@@ -26,7 +26,10 @@ data class CrashClipEntity(
     val exactExportAttempts: Int = 0,
     val lastExactExportAttemptAtMs: Long? = null,
     val lastExactExportError: String? = null,
-)
+    val tripSessionId: String? = null,
+) {
+    fun linkedTripSessionId(): String? = tripSessionId ?: telemetrySnapshot?.tripSessionId
+}
 
 @Serializable
 enum class CrashClipUploadState {

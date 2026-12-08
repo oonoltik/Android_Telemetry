@@ -191,7 +191,7 @@ class CrashClipUploadApi(
                     device_id = deviceId,
                     driver_id = driverId,
                     started_at = crashIso,
-                    linked_trip_session_id = entity.telemetrySnapshot?.tripSessionId,
+                    linked_trip_session_id = entity.linkedTripSessionId(),
                     camera_mode = cameraMode,
                     app_version = "android-${BuildConfig.VERSION_NAME}",
                     device_model = android.os.Build.MODEL,
@@ -208,7 +208,7 @@ class CrashClipUploadApi(
                 payload = CrashLogPayload(
                     crash_id = entity.crashId,
                     video_session_id = videoSessionId,
-                    trip_session_id = entity.telemetrySnapshot?.tripSessionId,
+                    trip_session_id = entity.linkedTripSessionId(),
                     crash_detected_at = crashIso,
                     latitude = entity.telemetrySnapshot?.lat,
                     longitude = entity.telemetrySnapshot?.lon,
@@ -231,7 +231,7 @@ class CrashClipUploadApi(
                 payload = CrashClipMetadataPayload(
                     crash_clip_id = entity.crashId,
                     video_session_id = videoSessionId,
-                    linked_trip_session_id = entity.telemetrySnapshot?.tripSessionId,
+                    linked_trip_session_id = entity.linkedTripSessionId(),
                     crash_detected_at = crashIso,
                     pre_seconds = (entity.preCrashMs / 1000L).toInt(),
                     post_seconds = (entity.postCrashMs / 1000L).toInt(),

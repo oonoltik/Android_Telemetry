@@ -53,17 +53,19 @@ class DashcamCrashCoordinator(
         val cameraType =
             recordingController.currentCameraType()
 
+        val tripSessionId = tripSessionIdProvider()?.trim()?.takeIf { it.isNotBlank() }
+
         val telemetrySnapshot =
             CrashTelemetryBuffer.nearestTo(
                 event.detectedAtMs,
-            )
+            )?.takeIf { tripSessionId != null && it.tripSessionId == tripSessionId }
 
         val telemetryTimeline =
             CrashTelemetryBuffer.window(
                 centerMs = event.detectedAtMs,
                 preMs = preCrashMs,
                 postMs = postCrashMs,
-            )
+            ).filter { tripSessionId != null && it.tripSessionId == tripSessionId }
 
         scope.launch {
             crashTelemetryEventDispatcher.enqueueCrashEvent(
@@ -71,7 +73,7 @@ class DashcamCrashCoordinator(
                 event = event,
                 deviceId = deviceId,
                 driverId = driverIdProvider()?.trim()?.takeIf { it.isNotBlank() },
-                sessionId = tripSessionIdProvider()?.trim()?.takeIf { it.isNotBlank() },
+                sessionId = tripSessionId,
                 videoSessionId = rollingSessionId,
                 cameraType = cameraType.name.lowercase(),
                 preCrashMs = preCrashMs,
@@ -102,6 +104,7 @@ class DashcamCrashCoordinator(
                     cameraType = cameraType,
                     telemetrySnapshot = telemetrySnapshot,
                     telemetryTimeline = telemetryTimeline,
+                    tripSessionId = tripSessionId,
                     attempt = 1,
                 )
             },
@@ -116,6 +119,7 @@ class DashcamCrashCoordinator(
         cameraType: DashcamCameraType,
         telemetrySnapshot: CrashTelemetrySnapshot?,
         telemetryTimeline: List<CrashTelemetrySnapshot>,
+        tripSessionId: String?,
         attempt: Int,
     ) {
         val postSegmentReady =
@@ -140,6 +144,7 @@ class DashcamCrashCoordinator(
                         cameraType = cameraType,
                         telemetrySnapshot = telemetrySnapshot,
                         telemetryTimeline = telemetryTimeline,
+                        tripSessionId = tripSessionId,
                         attempt = attempt + 1,
                     )
                 },
@@ -165,6 +170,7 @@ class DashcamCrashCoordinator(
                 postCrashMs = postCrashMs,
                 telemetrySnapshot = telemetrySnapshot,
                 telemetryTimeline = telemetryTimeline,
+                tripSessionId = tripSessionId,
             )
 
         android.util.Log.d(

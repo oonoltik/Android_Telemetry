@@ -358,7 +358,9 @@ fun TelemetryHomeScreen(
                     currentDriverId
                 },
                 tripSessionIdProvider = {
-                    state.sessionId
+                    com.alex.android_telemetry.TelemetryAppGraph.get(context).facade.observeState().value
+                        .takeIf { it.telemetryMode == TelemetryMode.COLLECTING || it.telemetryMode == TelemetryMode.PAUSED }
+                        ?.sessionId
                 },
             )
         }

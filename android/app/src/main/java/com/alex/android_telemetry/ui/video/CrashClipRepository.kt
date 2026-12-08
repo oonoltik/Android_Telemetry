@@ -107,6 +107,7 @@ class CrashClipRepository(
         postCrashMs: Long,
         telemetrySnapshot: CrashTelemetrySnapshot?,
         telemetryTimeline: List<CrashTelemetrySnapshot>,
+        tripSessionId: String?,
     ): CrashClipEntity {
 
 
@@ -197,6 +198,7 @@ class CrashClipRepository(
                 createdAtMs = System.currentTimeMillis(),
                 telemetrySnapshot = telemetrySnapshot,
                 telemetryTimeline = telemetryTimeline,
+                tripSessionId = tripSessionId,
                 assemblyState =
                     if (merged) {
                         CrashClipAssemblyState.COMPLETED
