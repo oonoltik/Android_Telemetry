@@ -822,12 +822,12 @@ private fun CrashClipCard(
                                     "○"
                                 }
                             } else if (hasMergedClip) {
-                                "⚠"
+                                "▶"
                             } else {
                                 "…"
                             },
-                        color = Color.White,
-                        fontSize = 28.sp,
+                        color = if (!selectionMode && hasMergedClip) Color(0xFFFF453A) else Color.White,
+                        fontSize = 26.sp,
                     )
                 }
 
