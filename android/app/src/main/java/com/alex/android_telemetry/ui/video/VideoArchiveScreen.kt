@@ -254,6 +254,7 @@ fun VideoArchiveScreen(
                     }
                 }
 
+                com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_export_result", kind = "batch", result = if (exportedCount == selectedCount) "ok" else "partial_or_error", count = exportedCount.toLong())
                 Toast
                     .makeText(
                         context,
@@ -300,6 +301,7 @@ fun VideoArchiveScreen(
                     }
                 }
 
+                com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_delete_result", kind = "batch", result = if (deletedCount == selectedCount) "ok" else "partial_or_error", count = deletedCount.toLong())
                 videos = videoRepository.loadVideos()
 
 
@@ -361,6 +363,7 @@ fun VideoArchiveScreen(
                                         )
                                     } ?: false
 
+                                com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_export_result", result = if (exported) "ok" else "error", count = if (exported) 1L else 0L)
                                 Toast
                                     .makeText(
                                         context,
@@ -378,6 +381,7 @@ fun VideoArchiveScreen(
                                     crashClipRepository.deleteCrashClip(
                                         item.crashId,
                                     )
+                                com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_delete_result", kind = "crash", result = if (deleted) "ok" else "error", count = if (deleted) 1L else 0L)
 
                                 if (deleted) {
                                     crashClips = crashClipRepository.loadCrashClips()
@@ -429,6 +433,7 @@ fun VideoArchiveScreen(
                                 val exported =
                                     videoRepository.exportVideoToGallery(item)
 
+                                com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_export_result", result = if (exported) "ok" else "error", count = if (exported) 1L else 0L)
                                 Toast
                                     .makeText(
                                         context,
@@ -444,6 +449,7 @@ fun VideoArchiveScreen(
                             onDelete = {
                                 val deleted =
                                     videoRepository.deleteVideo(item)
+                                com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_delete_result", kind = "regular", result = if (deleted) "ok" else "error", count = if (deleted) 1L else 0L)
 
                                 if (deleted) {
                                     videos = videoRepository.loadVideos()

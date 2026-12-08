@@ -41,25 +41,30 @@ class UsageAnalyticsWorker(context: Context, params: WorkerParameters) : Corouti
             repeat(10) {
                 val events = UsageAnalytics.batch(device)
                 if (events.isEmpty() || !UsageAnalytics.enabled()) return@withContext Result.success()
-                val body = json.encodeToString(UsageBatch(events)).toRequestBody("application/json".toMediaType())
                 val token = auth.getValidToken()
-                var ack: UsageAck? = null
-                for (base in listOf(TelemetryBackendConfig.EU_BASE_URL, TelemetryBackendConfig.RU_BASE_URL)) {
-                    if (!UsageAnalytics.enabled() || isStopped) return@withContext Result.success()
-                    try {
+                suspend fun send(base: String, items: List<UsageEvent>): Set<String> {
+                    if (items.isEmpty() || !UsageAnalytics.enabled() || isStopped) return emptySet()
+                    val body = json.encodeToString(UsageBatch(items)).toRequestBody("application/json".toMediaType())
+                    return try {
                         val req = Request.Builder().url(base.trimEnd('/') + "/app/events")
                             .header("Authorization", "Bearer $token").post(body).build()
                         client.newCall(req).execute().use { r ->
                             if (r.code == 401) auth.invalidateToken()
-                            if (r.isSuccessful) ack = json.decodeFromString<UsageAck>(r.body?.string().orEmpty())
+                            if (!r.isSuccessful) emptySet()
+                            else json.decodeFromString<UsageAck>(r.body?.string().orEmpty()).accepted_event_ids.toSet()
+                                .intersect(items.map { it.event_id }.toSet())
                         }
-                    } catch (e: CancellationException) { throw e } catch (_: Exception) { }
-                    if (ack != null) break
+                    } catch (e: CancellationException) { throw e } catch (_: Exception) { emptySet() }
                 }
-                val expected = events.map { it.event_id }.toSet()
-                val accepted = ack?.accepted_event_ids?.toSet()?.intersect(expected).orEmpty()
-                if (accepted.isEmpty()) return@withContext Result.retry()
-                UsageAnalytics.ack(device, accepted)
+                val accepted = send(TelemetryBackendConfig.EU_BASE_URL, events)
+                if (accepted.isNotEmpty()) UsageAnalytics.ack(device, accepted, primary = true)
+                if (accepted.size != events.size) {
+                    // A fallback ACK is durable on RU but not proof that EU received the data.
+                    val fallbackEvents = UsageAnalytics.batch(device, fallbackOnly = true)
+                    val fallbackAck = send(TelemetryBackendConfig.RU_BASE_URL, fallbackEvents)
+                    UsageAnalytics.ack(device, fallbackAck, primary = false)
+                    return@withContext Result.retry()
+                }
             }
             if (UsageAnalytics.batch(device).isEmpty()) Result.success() else Result.retry()
         } catch (e: CancellationException) { throw e } catch (_: Exception) { Result.retry() }

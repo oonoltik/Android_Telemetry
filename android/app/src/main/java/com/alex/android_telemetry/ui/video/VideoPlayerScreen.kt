@@ -102,7 +102,22 @@ fun VideoPlayerScreen(
         }
 
     DisposableEffect(player) {
+        var started = false
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying && !started) {
+                    started = true
+                    com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_play_started", kind = if (crashClip != null) "crash" else "regular")
+                }
+            }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_play_failed", kind = error.errorCode.toString())
+            }
+        }
+        player.addListener(listener)
+        if (player.isPlaying) listener.onIsPlayingChanged(true)
         onDispose {
+            player.removeListener(listener)
             player.release()
         }
     }

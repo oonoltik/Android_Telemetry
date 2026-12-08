@@ -399,6 +399,8 @@ class TelemetryOrchestrator(
         val started = stateMachine.start(mode, now).copy(dayMonitoringEnabled = current.dayMonitoringEnabled)
         mutableState.emit(started)
         runtimeStateStore.save(started)
+        com.alex.android_telemetry.telemetry.analytics.OperationalUsage.begin(started.sessionId)
+        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_started", trip = started.sessionId, kind = started.trackingMode?.name?.lowercase())
 
         startSourcesIfNeeded()
         subscribeIfNeeded()
@@ -454,6 +456,8 @@ class TelemetryOrchestrator(
         val finishingState = stateMachine.finish(current, now)
         mutableState.emit(finishingState)
         runtimeStateStore.save(finishingState)
+        com.alex.android_telemetry.telemetry.analytics.OperationalUsage.end()
+        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_stopped", trip = sessionId, kind = current.trackingMode?.name?.lowercase(), durationMs = current.startedAt?.let { (now.toEpochMilliseconds() - it.toEpochMilliseconds()).coerceAtLeast(0L) })
 
         Log.d("TelemetryTrip", "stopTrip(): stopping sensors sessionId=$sessionId")
         accelerometerSource.stop()
@@ -876,6 +880,7 @@ class TelemetryOrchestrator(
         val current = state.value
         if (current.telemetryMode != TelemetryMode.COLLECTING) return
 
+        com.alex.android_telemetry.telemetry.analytics.OperationalUsage.tick(current.sessionId, now, latestLocation, latestNetworkState, latestDeviceState)
         val imu = mergeImu(latestAccel, latestGyro)
         val motion = motionVectorComputer.compute(imu, latestLocation)
 

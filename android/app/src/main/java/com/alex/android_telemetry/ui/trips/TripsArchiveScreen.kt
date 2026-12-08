@@ -1,5 +1,6 @@
 package com.alex.android_telemetry.ui.trips
 
+import com.alex.android_telemetry.telemetry.analytics.UsageAnalytics
 import android.content.Context
 import android.util.Log
 import androidx.compose.foundation.background
@@ -442,8 +443,10 @@ private fun TripReportScreen(
                 driverId = trip.driverId.orEmpty(),
             ).also { freshReport ->
                 report = freshReport
+                if (showLoading) UsageAnalytics.record("trip_report_result", trip = trip.sessionId, result = "ok")
             }
         } catch (t: Throwable) {
+            if (showLoading) UsageAnalytics.record("trip_report_result", trip = trip.sessionId, result = "error")
             if (report == null) {
                 error = localizedArchiveError(context, t)
             } else {
@@ -468,6 +471,7 @@ private fun TripReportScreen(
     }
 
     LaunchedEffect(trip.sessionId) {
+        UsageAnalytics.record("trip_report_opened", trip = trip.sessionId, kind = if (autoRefreshAfterFinish) "automatic" else "manual")
         fetchReportOnce(showLoading = report == null)
     }
 
@@ -875,7 +879,7 @@ private fun SwiftReportMainSheet(
         }
 
         TextButton(
-            onClick = { showImpactDetails = !showImpactDetails },
+            onClick = { showImpactDetails = !showImpactDetails; if (showImpactDetails) UsageAnalytics.record("score_details_opened") },
             modifier = Modifier.fillMaxWidth(),
         ) {
             Row(
@@ -979,7 +983,7 @@ private fun SwiftReportMainSheet(
 
         SwiftOrangeButton(
             text = if (showFullDetails) stringResource(R.string.trips_common_hide) else stringResource(R.string.trips_common_more_details),
-            onClick = { showFullDetails = !showFullDetails },
+            onClick = { showFullDetails = !showFullDetails; if (showFullDetails) UsageAnalytics.record("trip_details_opened") },
         )
     }
 }

@@ -1,5 +1,6 @@
 package com.alex.android_telemetry
 
+import com.alex.android_telemetry.telemetry.analytics.UsageAnalytics
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -77,11 +78,15 @@ import com.alex.android_telemetry.telemetry.trips.api.TripReportDto
 class MainActivity : ComponentActivity() {
 
     private lateinit var graph: TelemetryAppGraph
+    private var foregroundStartedAt = 0L
 
     private val essentialPermissionsLauncher =
         registerForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
         ) { result ->
+            result.forEach { (permission, granted) ->
+                UsageAnalytics.record("permission_result", kind = permission.substringAfterLast('.'), result = if (granted) "granted" else "denied")
+            }
             Log.d("UI", "essential permissions result=$result")
         }
 
@@ -239,6 +244,7 @@ class MainActivity : ComponentActivity() {
                         currentDriverId = graph.driverRepository.getCurrentDriverId(),
                         currentLanguage = AppLanguageStore.get(this@MainActivity),
                         onLanguageChanged = { language ->
+                            UsageAnalytics.record("setting_changed", kind = "language", result = language.name.lowercase())
                             AppLanguageStore.set(this@MainActivity, language)
                             recreate()
                         },
@@ -370,6 +376,7 @@ class MainActivity : ComponentActivity() {
                             showDriverAccount = true
                         },
                         onOpenPermissionsBackground = {
+                            UsageAnalytics.record("settings_opened")
                             showSettingsScreen = true
                         },
                         onOpenDiagnostics = {
@@ -647,7 +654,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("app_foreground")
+        foregroundStartedAt = android.os.SystemClock.elapsedRealtime()
+        UsageAnalytics.record("app_foreground")
         if (::graph.isInitialized && canEnableDayMonitoring() &&
             !graph.driverRepository.getCurrentDriverId().isNullOrBlank() &&
             graph.dayMonitoringManager.isEnabled() &&
@@ -659,7 +667,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("app_background")
+        UsageAnalytics.record("app_background", durationMs = foregroundStartedAt.takeIf { it > 0L }?.let { android.os.SystemClock.elapsedRealtime() - it })
+        foregroundStartedAt = 0L
         super.onPause()
     }
 

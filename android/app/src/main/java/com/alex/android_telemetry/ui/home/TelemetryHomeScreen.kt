@@ -571,6 +571,7 @@ fun TelemetryHomeScreen(
 
                 dashcamController = dashcamController,
                 onToggleRecording = {
+                    com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_mode_requested", trip = state.sessionId, camera = if (useFrontCamera) "driver" else "road", result = if (isVideoRecording) "stop" else "start")
                     if (isVideoRecording) {
                         DashcamRecordingService.stop(context)
 

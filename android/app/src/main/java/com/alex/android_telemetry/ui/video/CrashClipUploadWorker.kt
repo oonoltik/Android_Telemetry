@@ -80,6 +80,7 @@ class CrashClipUploadWorker(
             "worker finished crashId=$crashId uploaded=$uploaded"
         )
 
+        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("crash_clip_upload_result", result = if (uploaded) "ok" else "retry", kind = cameraTypeRaw.lowercase())
         return if (uploaded) {
             Result.success()
         } else {

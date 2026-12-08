@@ -33,27 +33,32 @@ data class UsageEvent(
     val bytes: Long? = null,
 )
 
-internal class UsageQueue(context: Context) : SQLiteOpenHelper(context, "usage_events.db", null, 1) {
+internal class UsageQueue(context: Context) : SQLiteOpenHelper(context, "usage_events.db", null, 2) {
     private val codec = Json { encodeDefaults = true }
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, device_id TEXT NOT NULL, payload TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, device_id TEXT NOT NULL, payload TEXT NOT NULL, ru_acked INTEGER NOT NULL DEFAULT 0)")
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE outbox ADD COLUMN ru_acked INTEGER NOT NULL DEFAULT 0")
+    }
     fun insert(event: UsageEvent, deviceId: String) {
         val v = ContentValues().apply {
             put("event_id", event.event_id); put("device_id", deviceId); put("payload", codec.encodeToString(event))
         }
         writableDatabase.insertOrThrow("outbox", null, v)
     }
-    fun batch(deviceId: String): List<UsageEvent> = readableDatabase.query(
-        "outbox", arrayOf("payload"), "device_id=?", arrayOf(deviceId), null, null, "id ASC", "100"
+    fun batch(deviceId: String, fallbackOnly: Boolean = false): List<UsageEvent> = readableDatabase.query(
+        "outbox", arrayOf("payload"), if (fallbackOnly) "device_id=? AND ru_acked=0" else "device_id=?", arrayOf(deviceId), null, null, "id ASC", "100"
     ).use { cursor -> buildList { while (cursor.moveToNext()) add(codec.decodeFromString<UsageEvent>(cursor.getString(0))) } }
-    fun ack(deviceId: String, ids: Set<String>) {
+    fun ack(deviceId: String, ids: Set<String>, primary: Boolean) {
         if (ids.isEmpty()) return
         val db = writableDatabase
         db.beginTransaction()
         try {
-            ids.forEach { db.delete("outbox", "device_id=? AND event_id=?", arrayOf(deviceId, it)) }
+            ids.forEach { id ->
+                if (primary) db.delete("outbox", "device_id=? AND event_id=?", arrayOf(deviceId, id))
+                else db.update("outbox", ContentValues().apply { put("ru_acked", 1) }, "device_id=? AND event_id=?", arrayOf(deviceId, id))
+            }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }
@@ -68,7 +73,7 @@ object UsageAnalytics {
     private val lock = Any()
     private var queue: UsageQueue? = null
     private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    fun enabled(): Boolean = context?.let { prefs(it).getBoolean(ENABLED, false) } ?: false
+    fun enabled(): Boolean = context?.let { prefs(it).getBoolean(ENABLED, true) } ?: false
     fun initialize(c: Context) = synchronized(lock) {
         if (context == null) {
             context = c.applicationContext
@@ -99,10 +104,10 @@ object UsageAnalytics {
             schedule(c)
         } catch (e: Exception) { Log.e("UsageAnalytics", "Unable to persist usage event", e) }
     }
-    internal fun batch(device: String): List<UsageEvent> = synchronized(lock) {
-        if (enabled()) queue?.batch(device).orEmpty() else emptyList()
+    internal fun batch(device: String, fallbackOnly: Boolean = false): List<UsageEvent> = synchronized(lock) {
+        if (enabled()) queue?.batch(device, fallbackOnly).orEmpty() else emptyList()
     }
-    internal fun ack(device: String, ids: Set<String>) = synchronized(lock) { queue?.ack(device, ids); Unit }
+    internal fun ack(device: String, ids: Set<String>, primary: Boolean) = synchronized(lock) { queue?.ack(device, ids, primary); Unit }
     private fun constraints() = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
     private fun schedule(c: Context) {
         val request = OneTimeWorkRequestBuilder<UsageAnalyticsWorker>().setConstraints(constraints())

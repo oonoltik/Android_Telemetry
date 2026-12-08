@@ -127,6 +127,7 @@ fun SaveFishGameScreen(
 
         val started = gameStartedAtMs ?: windowOpenedAtMs
         val ended = gameEndedAtMs ?: now
+        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("glass_game_ended", result = if (aborted) "aborted" else "completed", durationMs = (ended - started).coerceAtLeast(0L))
 
         val batch = GlassGameBatchDto(
             deviceId = deviceId,
@@ -274,6 +275,7 @@ fun SaveFishGameScreen(
                     gameStartedAt = frame
                     if (gameStartedAtMs == null) {
                         gameStartedAtMs = System.currentTimeMillis()
+                        com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("glass_game_started")
                     }
                     return@withFrameNanos
                 }

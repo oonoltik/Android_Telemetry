@@ -1,5 +1,6 @@
 package com.alex.android_telemetry.ui.driver
 
+import com.alex.android_telemetry.telemetry.analytics.UsageAnalytics
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -165,6 +166,7 @@ fun DriverAccountScreen(
                 }
             }
 
+            UsageAnalytics.record("account_auth_result", kind = if (isNew) "register" else "login", result = if (authSuccess) "ok" else "error")
             if (!authSuccess) {
                 stage = DriverSetupStage.EnterId
                 return@launch
@@ -215,6 +217,7 @@ fun DriverAccountScreen(
                 }
 
                 is AccountDeleteResult.Failed -> {
+                    UsageAnalytics.record("account_delete_result", result = "error")
                     errorText = localizedDriverAuthError(context, result.message)
                     stage = DriverSetupStage.EnterId
                 }

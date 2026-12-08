@@ -15,7 +15,7 @@ object DmsUsageTracker {
     private var frames = 0L
     private var coveredMs = 0L
     private var faceMs = 0L
-    private val episodes = mutableMapOf<String, Long>()
+    private val episodes = mutableSetOf<String>()
     @Synchronized fun begin(video: String, trip: String?, initialMode: DriverMonitoringMode) {
         end()
         ref = Ref(video, trip)
@@ -26,7 +26,7 @@ object DmsUsageTracker {
     @Synchronized fun currentRef(): Ref? = ref
     @Synchronized fun modeChanged(value: DriverMonitoringMode) {
         if (value == mode) return
-        flush(); closeEpisodes(SystemClock.elapsedRealtime())
+        flush(); episodes.clear()
         mode = value
         lastFrame = 0L
         emit("dms_mode", kind = value.name.lowercase())
@@ -50,28 +50,24 @@ object DmsUsageTracker {
                 if (s.lookingRight) add("looking_right")
                 if (s.headDown) add("head_down")
                 if (s.perclos >= 0.45) add("perclos_critical") else if (s.perclos >= 0.28) add("perclos_warning")
-                add("state_" + s.fatigueState.name.lowercase())
+                if (s.fatigueState != com.alex.android_telemetry.ui.video.DriverFatigueState.NORMAL) add("state_" + s.fatigueState.name.lowercase())
             }
         }
-        (episodes.keys - active).forEach { kind ->
-            emit("dms_episode_ended", kind, duration = now - episodes.remove(kind)!!)
-        }
-        (active - episodes.keys).forEach { kind -> episodes[kind] = now; emit("dms_episode_started", kind) }
+        // A rising edge is one detector execution; do not send frame-level data or episode duration.
+        (active - episodes).forEach { kind -> emit("dms_detector_triggered", kind, count = 1L) }
+        episodes.retainAll(active)
+        episodes.addAll(active)
         if (now - windowStart >= 30_000) flush()
     }
     @Synchronized fun alert(refAtAlert: Ref?, kind: String, result: String) {
         refAtAlert ?: return
-        UsageAnalytics.record("dms_alert", video = refAtAlert.video, trip = refAtAlert.trip,
+        UsageAnalytics.record("dms_alert",
             camera = "driver", kind = kind, result = result)
     }
     @Synchronized fun end() {
         if (ref == null) return
-        flush(); closeEpisodes(SystemClock.elapsedRealtime()); emit("dms_ended")
+        flush(); episodes.clear(); emit("dms_ended")
         ref = null; mode = DriverMonitoringMode.OFF; lastFrame = 0L
-    }
-    private fun closeEpisodes(now: Long) {
-        episodes.forEach { (kind, start) -> emit("dms_episode_ended", kind, duration = now - start) }
-        episodes.clear()
     }
     private fun flush() {
         if (ref != null && windowStart > 0L) {
@@ -82,8 +78,8 @@ object DmsUsageTracker {
         windowStart = SystemClock.elapsedRealtime(); frames = 0; coveredMs = 0; faceMs = 0
     }
     private fun emit(type: String, kind: String? = null, duration: Long? = null, count: Long? = null) {
-        val r = ref ?: return
-        UsageAnalytics.record(type, video = r.video, trip = r.trip, camera = "driver", kind = kind,
+        if (ref == null) return
+        UsageAnalytics.record(type, camera = "driver", kind = kind,
             durationMs = duration, count = count)
     }
 }
