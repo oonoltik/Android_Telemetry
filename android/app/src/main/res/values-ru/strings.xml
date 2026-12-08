@@ -500,4 +500,7 @@
 
 
 
+    <string name="home_day_monitoring">Автоматические поездки</string>
+    <string name="home_day_monitoring_hint">Распознавание поездок в течение дня</string>
+    <string name="home_day_monitoring_permissions">Разрешите геолокацию и физическую активность, затем включите автоматические поездки снова.</string>
 </resources>

@@ -33,6 +33,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Divider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -119,6 +120,7 @@ fun TelemetryHomeScreen(
     currentDriverId: String?,
     onStartTrip: () -> Unit,
     onStopTrip: () -> Unit,
+    onDayMonitoringChanged: (Boolean) -> Unit,
     onOpenTripsArchive: () -> Unit,
     onOpenSaveFishGame: () -> Unit,
     onOpenDriverAccount: () -> Unit,
@@ -625,7 +627,11 @@ fun TelemetryHomeScreen(
 
             )
 
-            TrackingModeSegment()
+            TrackingModeSegment(
+                enabled = state.dayMonitoringEnabled,
+                hasDriver = hasDriver,
+                onChanged = onDayMonitoringChanged,
+            )
 
 
 
@@ -1195,8 +1201,24 @@ private fun VideoModeButton(
 }
 
 @Composable
-private fun TrackingModeSegment() {
-
+private fun TrackingModeSegment(
+    enabled: Boolean,
+    hasDriver: Boolean,
+    onChanged: (Boolean) -> Unit,
+) {
+    SwiftCard(cornerRadius = 16, padding = 12) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.home_day_monitoring), style = TelemetryTypography.BodyEmphasis)
+                Text(stringResource(R.string.home_day_monitoring_hint), color = SwiftSecondaryText, style = TelemetryTypography.Callout)
+            }
+            Switch(checked = enabled, onCheckedChange = onChanged, enabled = hasDriver || enabled)
+        }
+    }
 }
 @Composable
 private fun DriveTelemetryGuideButton(

@@ -12,6 +12,8 @@ import com.alex.android_telemetry.telemetry.domain.model.ActivitySample
 import com.google.android.gms.location.ActivityRecognition
 import com.google.android.gms.location.ActivityRecognitionResult
 import com.google.android.gms.location.DetectedActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -30,8 +32,8 @@ class AndroidActivityRecognitionSource(
     private var receiver: BroadcastReceiver? = null
     private var started = false
 
-    override suspend fun start() {
-        if (started) return
+    override suspend fun start() = withContext(Dispatchers.Main.immediate) {
+        if (started) return@withContext
 
         val filter = IntentFilter(ACTION_ACTIVITY_UPDATES)
         val broadcastReceiver = object : BroadcastReceiver() {
@@ -41,6 +43,7 @@ class AndroidActivityRecognitionSource(
 
                 val result = ActivityRecognitionResult.extractResult(intent) ?: return
                 val mostProbable = result.mostProbableActivity ?: return
+                Log.d("TelemetryActivity", "Activity=${mapActivityType(mostProbable.type)} confidence=${mapConfidence(mostProbable.confidence)}")
 
                 mutableSamples.tryEmit(
                     ActivitySample(
@@ -65,21 +68,29 @@ class AndroidActivityRecognitionSource(
         receiver = broadcastReceiver
 
         try {
+            started = true
             client.requestActivityUpdates(
                 detectionIntervalMillis,
                 pendingIntent(context),
-            ).addOnFailureListener {
+            ).addOnSuccessListener {
+                Log.d("TelemetryActivity", "Activity updates registered")
+            }.addOnFailureListener {
                 Log.e("TelemetryActivity", "requestActivityUpdates failed", it)
+                if (receiver === broadcastReceiver) {
+                    started = false
+                    unregisterReceiverQuietly()
+                }
             }
-            started = true
         } catch (security: SecurityException) {
+            started = false
             Log.e("TelemetryActivity", "ACTIVITY_RECOGNITION permission missing", security)
             unregisterReceiverQuietly()
         }
+        Unit
     }
 
-    override suspend fun stop() {
-        if (!started) return
+    override suspend fun stop() = withContext(Dispatchers.Main.immediate) {
+        if (!started) return@withContext
         client.removeActivityUpdates(pendingIntent(context))
         unregisterReceiverQuietly()
         started = false
@@ -114,7 +125,7 @@ class AndroidActivityRecognitionSource(
     private fun pendingIntent(context: Context): PendingIntent {
         val intent = Intent(ACTION_ACTIVITY_UPDATES).setPackage(context.packageName)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
         return PendingIntent.getBroadcast(
             context,
             REQUEST_CODE,

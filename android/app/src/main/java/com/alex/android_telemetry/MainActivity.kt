@@ -332,6 +332,16 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
+                        onDayMonitoringChanged = { enabled ->
+                            if (enabled && !canEnableDayMonitoring()) {
+                                requestEssentialPermissionsIfNeeded()
+                                android.widget.Toast.makeText(this@MainActivity, R.string.home_day_monitoring_permissions, android.widget.Toast.LENGTH_LONG).show()
+                            } else {
+                                runCatching {
+                                    if (enabled) serviceStarter.enableDayMonitoring() else serviceStarter.disableDayMonitoring()
+                                }.onFailure { Log.e("DayMonitoring", "toggle failed", it) }
+                            }
+                        },
                         onOpenDriveTelemetryGuide = {
                             showDriveTelemetryGuide = true
                         },
@@ -625,6 +635,23 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        if (::graph.isInitialized && canEnableDayMonitoring() &&
+            !graph.driverRepository.getCurrentDriverId().isNullOrBlank() &&
+            graph.dayMonitoringManager.isEnabled() &&
+            graph.facade.observeState().value.sessionId == null
+        ) {
+            runCatching { TelemetryServiceStarter(applicationContext).enableDayMonitoring() }
+                .onFailure { Log.e("DayMonitoring", "restore monitor failed", it) }
+        }
+    }
+
+    private fun canEnableDayMonitoring(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED &&
+            (!BuildConfig.USES_GMS_ACTIVITY_RECOGNITION || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED)
 
     private fun requestEssentialPermissionsIfNeeded() {
         val permissions =

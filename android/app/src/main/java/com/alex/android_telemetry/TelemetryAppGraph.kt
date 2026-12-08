@@ -274,7 +274,7 @@ class TelemetryAppGraph private constructor(
             val dayMonitoringStateStore = DayMonitoringStateStore(context)
 
             val dayMonitoringManager = DayMonitoringManager(
-                scope = applicationScope,
+                scope = CoroutineScope(applicationScope.coroutineContext + Dispatchers.Main.immediate),
                 activityRecognitionSource = activityRecognitionSource,
                 telemetryFacade = facade,
                 stateStore = dayMonitoringStateStore,

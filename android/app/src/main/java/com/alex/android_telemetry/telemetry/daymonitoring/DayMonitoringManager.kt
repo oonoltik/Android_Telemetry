@@ -20,12 +20,16 @@ class DayMonitoringManager(
     private val onAutoStopRequested: suspend () -> Unit,
 ) {
     private var collectionJob: Job? = null
+    @Volatile private var transitionRequested = false
+
+    fun isEnabled(): Boolean = stateStore.load().enabled
 
     fun start() {
         if (collectionJob != null) return
 
         scope.launch {
             syncRuntimeState()
+            if (isEnabled()) activityRecognitionSource.start()
         }
 
         collectionJob = activityRecognitionSource.samples
@@ -39,63 +43,66 @@ class DayMonitoringManager(
         collectionJob?.cancel()
         collectionJob = null
         tripGate.reset()
+        transitionRequested = false
+        if (telemetryFacade.observeState().value.sessionId == null) {
+            scope.launch { activityRecognitionSource.stop() }
+        }
     }
 
     fun enable() {
         stateStore.setEnabled(true)
         scope.launch {
             syncRuntimeState()
+            if (isEnabled()) activityRecognitionSource.start()
         }
         Log.d("DayMonitoring", "enabled=true")
     }
 
-    fun disable() {
+    suspend fun disable() {
         stateStore.setEnabled(false)
         tripGate.reset()
 
-        scope.launch {
-            val dmState = stateStore.load()
-            val runtime = telemetryFacade.observeState().value
-            val currentSessionId = runtime.sessionId
-
-            if (
-                dmState.autoStartedTripActive &&
-                currentSessionId != null &&
-                dmState.autoStartedSessionId == currentSessionId
-            ) {
-                Log.d(
-                    "DayMonitoring",
-                    "disable(): stopping owned auto trip sessionId=$currentSessionId"
-                )
-                onAutoStopRequested()
-            }
-
+        val dmState = stateStore.load()
+        val runtime = telemetryFacade.observeState().value
+        val currentSessionId = runtime.sessionId
+        if (dmState.autoStartedTripActive && currentSessionId != null && dmState.autoStartedSessionId == currentSessionId) {
+            transitionRequested = true
+            onAutoStopRequested()
+        } else {
             stateStore.markAutoTripStopped()
-            syncRuntimeState()
+            transitionRequested = false
+            if (currentSessionId == null) activityRecognitionSource.stop()
         }
+        syncRuntimeState()
 
         Log.d("DayMonitoring", "enabled=false")
     }
 
     suspend fun markAutoTripStartedFromService() {
         val currentState = telemetryFacade.observeState().value
-        stateStore.markAutoTripStarted(currentState.sessionId)
+        if (currentState.trackingMode == com.alex.android_telemetry.telemetry.domain.model.TrackingMode.DAY_MONITORING && currentState.sessionId != null) {
+            stateStore.markAutoTripStarted(currentState.sessionId)
+        }
+        transitionRequested = false
         syncRuntimeState()
     }
 
     suspend fun markTripStoppedFromService() {
         stateStore.markAutoTripStopped()
+        tripGate.reset()
+        transitionRequested = false
         syncRuntimeState()
+        if (isEnabled()) activityRecognitionSource.start()
     }
 
     private suspend fun handleSample(sample: ActivitySample) {
-        telemetryFacade.recordActivitySample(sample)
-
+        // Active trips already collect these samples in TelemetryRuntime.
         val dmState = stateStore.load()
-        if (!dmState.enabled) return
+        if (!dmState.enabled || transitionRequested) return
 
         val runtime = telemetryFacade.observeState().value
         val currentSessionId = runtime.sessionId
+        if (runtime.telemetryMode == com.alex.android_telemetry.telemetry.domain.model.TelemetryMode.FINISHING) return
 
         val decision = tripGate.evaluate(
             sample = sample,
@@ -116,10 +123,11 @@ class DayMonitoringManager(
                         "DayMonitoring",
                         "AUTO_START activity=${sample.dominant} confidence=${sample.confidence}"
                     )
-                    onAutoStartRequested()
-                    val updatedState = telemetryFacade.observeState().value
-                    stateStore.markAutoTripStarted(updatedState.sessionId)
-                    syncRuntimeState()
+                    transitionRequested = true
+                    try { onAutoStartRequested() } catch (e: Exception) {
+                        transitionRequested = false
+                        Log.e("DayMonitoring", "auto start request failed", e)
+                    }
                 }
             }
 
@@ -129,9 +137,11 @@ class DayMonitoringManager(
                         "DayMonitoring",
                         "AUTO_STOP activity=${sample.dominant} confidence=${sample.confidence} sessionId=$currentSessionId"
                     )
-                    onAutoStopRequested()
-                    stateStore.markAutoTripStopped()
-                    syncRuntimeState()
+                    transitionRequested = true
+                    try { onAutoStopRequested() } catch (e: Exception) {
+                        transitionRequested = false
+                        Log.e("DayMonitoring", "auto stop request failed", e)
+                    }
                 }
             }
         }

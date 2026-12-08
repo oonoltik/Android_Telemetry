@@ -500,4 +500,7 @@ Move the glass carefully — the water reacts to motion and may spill. The fish 
 
 
 
+    <string name="home_day_monitoring">Automatic trips</string>
+    <string name="home_day_monitoring_hint">Detect driving throughout the day</string>
+    <string name="home_day_monitoring_permissions">Allow location and physical activity, then turn on automatic trips again.</string>
 </resources>

@@ -396,7 +396,7 @@ class TelemetryOrchestrator(
         manualNonAutomotiveSinceMs = null
         manualAutoStoppingNow = false
 
-        val started = stateMachine.start(mode, now)
+        val started = stateMachine.start(mode, now).copy(dayMonitoringEnabled = current.dayMonitoringEnabled)
         mutableState.emit(started)
         runtimeStateStore.save(started)
 
@@ -460,7 +460,7 @@ class TelemetryOrchestrator(
         gyroscopeSource.stop()
         locationSource.stop()
         headingSource?.stop()
-        activityRecognitionSource.stop()
+        if (!current.dayMonitoringEnabled) activityRecognitionSource.stop()
         pedometerSource.stop()
         altimeterSource.stop()
         screenInteractionSource.stop()
@@ -556,6 +556,7 @@ class TelemetryOrchestrator(
         }
 
         val stoppedState = stateMachine.stop().copy(
+            dayMonitoringEnabled = state.value.dayMonitoringEnabled,
             pendingFinish = finalPendingFinish,
             finishUiState = finalUiState,
             lastTripReport = finalReport,

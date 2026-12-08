@@ -32,6 +32,9 @@ class TelemetryForegroundService : Service() {
         )
 
         appGraph.dayMonitoringManager.start()
+        if (appGraph.dayMonitoringManager.isEnabled()) {
+            startForeground(ForegroundIds.TELEMETRY_NOTIFICATION_ID, ServiceLocator.appContainer.notificationFactory.buildDayMonitoringNotification())
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -65,7 +68,9 @@ class TelemetryForegroundService : Service() {
 
         serviceScope.launch {
             appGraph.facade.startTrip(mode = trackingMode)
-            appGraph.dayMonitoringManager.markTripStoppedFromService()
+            if (appGraph.facade.observeState().value.trackingMode == TrackingMode.DAY_MONITORING) {
+                appGraph.dayMonitoringManager.markAutoTripStartedFromService()
+            } else appGraph.dayMonitoringManager.markTripStoppedFromService()
 
             startForeground(
                 ForegroundIds.TELEMETRY_NOTIFICATION_ID,
@@ -87,7 +92,7 @@ class TelemetryForegroundService : Service() {
 
             appGraph.facade.stopTrip()
             appGraph.dayMonitoringManager.markTripStoppedFromService()
-            stopSelf()
+            resumeMonitoringOrStop()
         }
     }
 
@@ -108,6 +113,7 @@ class TelemetryForegroundService : Service() {
 
     private fun handleEnableDayMonitoring() {
         appGraph.dayMonitoringManager.enable()
+        if (appGraph.facade.observeState().value.sessionId != null) return
 
         startForeground(
             ForegroundIds.TELEMETRY_NOTIFICATION_ID,
@@ -118,18 +124,23 @@ class TelemetryForegroundService : Service() {
     }
 
     private fun handleDisableDayMonitoring() {
-        appGraph.dayMonitoringManager.disable()
-
-        startForeground(
-            ForegroundIds.TELEMETRY_NOTIFICATION_ID,
-            ServiceLocator.appContainer.notificationFactory.buildIdleNotification()
-        )
-
-        Log.d("TelemetryService", "day monitoring disabled")
+        serviceScope.launch {
+            appGraph.dayMonitoringManager.disable()
+            if (appGraph.facade.observeState().value.sessionId == null) stopSelf()
+            Log.d("TelemetryService", "day monitoring disabled")
+        }
     }
 
     private fun handleAutoStartTrip() {
         serviceScope.launch {
+            if (!appGraph.dayMonitoringManager.isEnabled() || appGraph.driverRepository.getCurrentDriverId().isNullOrBlank()) {
+                appGraph.dayMonitoringManager.markTripStoppedFromService()
+                return@launch
+            }
+            if (appGraph.facade.observeState().value.sessionId != null) {
+                appGraph.dayMonitoringManager.markAutoTripStartedFromService()
+                return@launch
+            }
             appGraph.facade.startTrip(mode = TrackingMode.DAY_MONITORING)
             appGraph.dayMonitoringManager.markAutoTripStartedFromService()
 
@@ -144,8 +155,18 @@ class TelemetryForegroundService : Service() {
         }
     }
 
+    private fun resumeMonitoringOrStop() {
+        if (appGraph.dayMonitoringManager.isEnabled()) {
+            startForeground(ForegroundIds.TELEMETRY_NOTIFICATION_ID, ServiceLocator.appContainer.notificationFactory.buildDayMonitoringNotification())
+        } else stopSelf()
+    }
+
     private fun handleAutoStopTrip() {
         serviceScope.launch {
+            if (appGraph.facade.observeState().value.trackingMode != TrackingMode.DAY_MONITORING) {
+                appGraph.dayMonitoringManager.markTripStoppedFromService()
+                return@launch
+            }
             startForeground(
                 ForegroundIds.TELEMETRY_NOTIFICATION_ID,
                 ServiceLocator.appContainer.notificationFactory.buildStoppingNotification(
@@ -157,7 +178,7 @@ class TelemetryForegroundService : Service() {
             appGraph.dayMonitoringManager.markTripStoppedFromService()
 
             Log.d("TelemetryService", "auto trip stopped")
-            stopSelf()
+            resumeMonitoringOrStop()
         }
     }
 }
