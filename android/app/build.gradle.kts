@@ -24,8 +24,8 @@ android {
         applicationId = "com.alex.android_telemetry"
         minSdk = 24
         targetSdk = 36
-        versionCode = 17
-        versionName = "1.17"
+        versionCode = 18
+        versionName = "1.18"
 
 
 
@@ -109,6 +109,20 @@ android {
         compose = true
         buildConfig = true
     }
+}
+
+// A Google Play release must retain the working registration configuration.
+// Never log the registration key or commit its value to source control.
+val registrationKeyForRelease = providers.gradleProperty("ANDROID_REGISTER_KEY")
+val verifyGmsReleaseRegistrationConfig by tasks.registering {
+    doLast {
+        check(!registrationKeyForRelease.orNull.isNullOrBlank()) {
+            "ANDROID_REGISTER_KEY is missing: refusing to build a Google Play release."
+        }
+    }
+}
+tasks.matching { it.name == "preGmsReleaseBuild" }.configureEach {
+    dependsOn(verifyGmsReleaseRegistrationConfig)
 }
 
 dependencies {
