@@ -72,6 +72,12 @@ class TelemetryOutboxRepository(
         )
     }
 
+    suspend fun releaseInFlight(ids: List<Long>) {
+        if (ids.isNotEmpty()) {
+            dao.releaseInFlight(ids, clock.now().toEpochMilliseconds())
+        }
+    }
+
     suspend fun reclaimStaleInFlight(staleBeforeEpochMs: Long) {
         val now = clock.now().toEpochMilliseconds()
         dao.reclaimStaleInFlight(

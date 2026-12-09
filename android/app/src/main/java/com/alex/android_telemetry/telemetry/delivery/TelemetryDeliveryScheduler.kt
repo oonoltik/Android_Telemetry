@@ -56,7 +56,7 @@ class TelemetryDeliveryScheduler(
     fun scheduleDrainRecheck(delayMs: Long = 3_000L) {
         val request = OneTimeWorkRequestBuilder<TelemetryDeliveryWorker>()
             .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
             .addTag(DRAIN_RECHECK_TAG)
             .setConstraints(
                 Constraints.Builder()

@@ -123,6 +123,23 @@ interface TelemetryOutboxDao {
         retryWaitStatus: String = TelemetryOutboxStatus.RETRY_WAIT,
     ): Int
 
+    // Release only claims that have not already been acknowledged or failed.
+    @Query(
+        """
+        UPDATE telemetry_outbox
+        SET status = :pendingStatus,
+            next_retry_at_epoch_ms = NULL,
+            updated_at_epoch_ms = :updatedAtEpochMs
+        WHERE id IN (:ids) AND status = :inFlightStatus
+        """
+    )
+    suspend fun releaseInFlight(
+        ids: List<Long>,
+        updatedAtEpochMs: Long,
+        inFlightStatus: String = TelemetryOutboxStatus.IN_FLIGHT,
+        pendingStatus: String = TelemetryOutboxStatus.PENDING,
+    ): Int
+
     @Query(
         """
         UPDATE telemetry_outbox

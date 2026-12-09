@@ -1,6 +1,7 @@
 package com.alex.android_telemetry.telemetry.delivery.api
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -79,6 +80,7 @@ class OkHttpTelemetryDeliveryApi(
                     )
                 }
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Log.d(
                     "TelemetryDelivery",
                     "HTTP exception route=$route: ${t::class.java.simpleName}: ${t.message}"

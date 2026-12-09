@@ -204,10 +204,10 @@ class DriverMonitoringAnalyzer(
         0
 
     private val yawnFramesThreshold =
-        45
+        35
 
     private val yawnMouthOpenThreshold =
-        0.40f
+        0.30f
 
     override fun onInit(
         status: Int,

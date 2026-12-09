@@ -6,6 +6,7 @@ import com.alex.android_telemetry.telemetry.delivery.api.DeliveryRoute
 import com.alex.android_telemetry.telemetry.delivery.api.TelemetryApiResult
 import com.alex.android_telemetry.telemetry.delivery.api.TelemetryDeliveryApi
 import com.alex.android_telemetry.telemetry.ingest.repository.TelemetryOutboxRepository
+import com.alex.android_telemetry.telemetry.ingest.storage.TelemetryOutboxEntity
 import kotlinx.datetime.Clock
 
 data class DeliveryPrioritySnapshot(
@@ -38,12 +39,27 @@ class TelemetryDeliveryProcessor(
         val prioritySessionIds = prioritySnapshot.prioritySessionIds
         val blockingPrioritySessionIds = prioritySnapshot.blockingPrioritySessionIds
 
-        val items = repository.claimNextForDelivery(
-            limit = policy.maxBatchCountPerRun,
-            prioritySessionIds = prioritySessionIds,
-            // Prioritize ready batches, but an unresolved report must not starve other sessions.
-            pauseNormalQueueOnPriorityMiss = false,
-        )
+        return withDeliveryClaims(
+            claim = {
+                repository.claimNextForDelivery(
+                    limit = policy.maxBatchCountPerRun,
+                    prioritySessionIds = prioritySessionIds,
+                    // Prioritize ready batches, but an unresolved report must not starve other sessions.
+                    pauseNormalQueueOnPriorityMiss = false,
+                )
+            },
+            release = { claimed -> repository.releaseInFlight(claimed.map { it.id }) },
+        ) { items ->
+            processClaimedItems(items, now, prioritySessionIds, blockingPrioritySessionIds)
+        }
+    }
+
+    private suspend fun processClaimedItems(
+        items: List<TelemetryOutboxEntity>,
+        now: Long,
+        prioritySessionIds: Set<String>,
+        blockingPrioritySessionIds: Set<String>,
+    ): DeliveryRunResult {
         Log.d(
             "TelemetryDelivery",
             "runOnce(): prioritySessionIds=$prioritySessionIds blockingPrioritySessionIds=$blockingPrioritySessionIds"
