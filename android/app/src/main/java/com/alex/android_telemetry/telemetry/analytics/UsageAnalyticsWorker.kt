@@ -9,6 +9,8 @@ import com.alex.android_telemetry.telemetry.delivery.TelemetryBackendConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
@@ -24,7 +26,9 @@ internal data class UsageBatch(val events: List<UsageEvent>)
 internal data class UsageAck(val accepted_event_ids: List<String>)
 
 class UsageAnalyticsWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+    override suspend fun doWork(): Result = deliveryMutex.withLock { runDelivery() }
+
+    private suspend fun runDelivery(): Result = withContext(Dispatchers.IO) {
         if (!UsageAnalytics.enabled()) return@withContext Result.success()
         val provider = TelemetryDeviceIdProvider(applicationContext)
         val device = provider.get()
@@ -70,5 +74,8 @@ class UsageAnalyticsWorker(context: Context, params: WorkerParameters) : Corouti
             }
             if (UsageAnalytics.batch(device).isEmpty()) Result.success() else Result.retry()
         } catch (e: CancellationException) { throw e } catch (_: Exception) { Result.retry() }
+    }
+    private companion object {
+        val deliveryMutex = Mutex()
     }
 }

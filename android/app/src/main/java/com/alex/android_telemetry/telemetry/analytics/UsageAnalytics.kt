@@ -69,6 +69,7 @@ object UsageAnalytics {
     private const val PREFS = "usage_analytics_v1"
     private const val ENABLED = "consent_enabled"
     private const val WORK = "usage_analytics_delivery"
+    private const val ACK_RETRY_MIGRATED = "ack_retry_migrated_v2"
     @Volatile private var context: Context? = null
     private val lock = Any()
     private var queue: UsageQueue? = null
@@ -79,7 +80,12 @@ object UsageAnalytics {
             context = c.applicationContext
             queue = UsageQueue(c.applicationContext)
         }
-        if (enabled()) schedulePeriodic(c.applicationContext)
+        if (enabled()) {
+            // Old versions may have an hour-long retry backoff even after an upgrade.
+            // Replace only the immediate analytics work once; the durable queue is untouched.
+            val restart = !prefs(c).getBoolean(ACK_RETRY_MIGRATED, false)
+            schedulePeriodic(c.applicationContext, restartImmediate = restart)
+        }
     }
     fun setEnabled(value: Boolean) = synchronized(lock) {
         val c = context ?: return@synchronized
@@ -109,15 +115,25 @@ object UsageAnalytics {
     }
     internal fun ack(device: String, ids: Set<String>, primary: Boolean) = synchronized(lock) { queue?.ack(device, ids, primary); Unit }
     private fun constraints() = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-    private fun schedule(c: Context) {
+    private fun schedule(c: Context, restart: Boolean = false) {
         val request = OneTimeWorkRequestBuilder<UsageAnalyticsWorker>().setConstraints(constraints())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).addTag(WORK).build()
-        WorkManager.getInstance(c).enqueueUniqueWork(WORK, ExistingWorkPolicy.KEEP, request)
+        val operation = WorkManager.getInstance(c).enqueueUniqueWork(
+            WORK, if (restart) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP, request
+        )
+        if (restart) {
+            operation.result.addListener({
+                runCatching {
+                    operation.result.get()
+                    prefs(c).edit().putBoolean(ACK_RETRY_MIGRATED, true).apply()
+                }.onFailure { Log.w("UsageAnalytics", "Unable to reset legacy delivery retry", it) }
+            }, androidx.core.content.ContextCompat.getMainExecutor(c))
+        }
     }
-    private fun schedulePeriodic(c: Context) {
+    private fun schedulePeriodic(c: Context, restartImmediate: Boolean = false) {
         val request = PeriodicWorkRequestBuilder<UsageAnalyticsWorker>(15, TimeUnit.MINUTES)
             .setConstraints(constraints()).addTag(WORK).build()
         WorkManager.getInstance(c).enqueueUniquePeriodicWork(WORK + "_periodic", ExistingPeriodicWorkPolicy.KEEP, request)
-        schedule(c)
+        schedule(c, restart = restartImmediate)
     }
 }

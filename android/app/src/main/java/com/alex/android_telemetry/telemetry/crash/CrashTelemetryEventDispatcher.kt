@@ -139,12 +139,5 @@ class CrashTelemetryEventDispatcher(
             "CrashTelemetry",
             "queued crash telemetry crashId=$crashId sessionId=$safeSessionId driverId=$driverId videoSessionId=$videoSessionId g=${event.gForce}"
         )
-        Log.d("CrashTelemetry", "before enqueue")
-        enqueuer.enqueue(batch)
-        Log.d("CrashTelemetry", "after enqueue")
-
-        Log.d("CrashTelemetry", "before scheduleImmediate")
-        scheduler.scheduleImmediate()
-        Log.d("CrashTelemetry", "after scheduleImmediate")
     }
 }
