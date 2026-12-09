@@ -5,6 +5,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.SystemClock
+import android.util.Log
 import kotlin.math.sqrt
 
 class CrashDetectionManager(
@@ -29,17 +31,21 @@ class CrashDetectionManager(
     private val localCooldownMs: Long =
         20_000L
 
-    private var lastCrashAtMs: Long = 0L
+    private var lastCrashAtElapsedMs: Long? = null
+    private var registeredAtElapsedMs: Long = 0L
 
     private var listener: ((CrashEvent) -> Unit)? = null
 
-    private val gravity = FloatArray(3)
+    private val accelerationFilter = CrashAccelerationFilter()
 
     fun start(
         onCrashDetected: (CrashEvent) -> Unit,
     ) {
+        val alreadyRegistered = listener != null
         listener = onCrashDetected
-
+        if (alreadyRegistered) return
+        accelerationFilter.reset()
+        registeredAtElapsedMs = SystemClock.elapsedRealtime()
         sensor?.let {
             sensorManager.registerListener(
                 this,
@@ -52,37 +58,23 @@ class CrashDetectionManager(
     fun stop() {
         sensorManager.unregisterListener(this)
         listener = null
+        accelerationFilter.reset()
     }
 
     override fun onSensorChanged(
         event: SensorEvent,
     ) {
-        val now = System.currentTimeMillis()
-
-        if (now - lastCrashAtMs < localCooldownMs) {
-            return
-        }
-
-        val gForce =
-            if (event.sensor.type == Sensor.TYPE_LINEAR_ACCELERATION) {
-                calculateLinearGForce(
-                    x = event.values[0],
-                    y = event.values[1],
-                    z = event.values[2],
-                )
-            } else {
-                calculateHighPassGForce(event)
-            }
-
+        if (listener == null || event.values.size < 3) return
+        val elapsed = SystemClock.elapsedRealtime()
+        val linear = event.sensor.type == Sensor.TYPE_LINEAR_ACCELERATION
+        val gForce = accelerationFilter.sample(event.values[0], event.values[1], event.values[2], linear) ?: return
+        // Keep the gravity filter current even during cooldown. Monotonic time avoids wall-clock jumps.
+        if (lastCrashAtElapsedMs?.let { elapsed - it < localCooldownMs } == true) return
         if (gForce > crashThresholdG) {
-            lastCrashAtMs = now
-
-            listener?.invoke(
-                CrashEvent(
-                    detectedAtMs = now,
-                    gForce = gForce,
-                )
-            )
+            lastCrashAtElapsedMs = elapsed
+            val source = if (linear) "linear_acceleration" else "accelerometer"
+            Log.d("CrashDetection", "Impact candidate sensor=$source g=$gForce msSinceRegistration=${elapsed - registeredAtElapsedMs}")
+            listener?.invoke(CrashEvent(detectedAtMs = System.currentTimeMillis(), gForce = gForce, source = source))
         }
     }
 
@@ -91,51 +83,27 @@ class CrashDetectionManager(
         accuracy: Int,
     ) = Unit
 
-    private fun calculateLinearGForce(
-        x: Float,
-        y: Float,
-        z: Float,
-    ): Double {
-        val magnitude =
-            sqrt(
-                x.toDouble() * x.toDouble() +
-                        y.toDouble() * y.toDouble() +
-                        z.toDouble() * z.toDouble()
-            )
+}
 
-        return magnitude / SensorManager.GRAVITY_EARTH
-    }
-
-    private fun calculateHighPassGForce(
-        event: SensorEvent,
-    ): Double {
+/** A pure filter: initialize gravity from the first raw sample, not from zero. */
+internal class CrashAccelerationFilter {
+    private val gravity = FloatArray(3)
+    private var initialized = false
+    fun reset() { initialized = false; gravity.fill(0f) }
+    fun sample(x: Float, y: Float, z: Float, linear: Boolean): Double? {
+        if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return null
+        if (linear) return magnitude(x, y, z)
+        if (!initialized) {
+            gravity[0] = x; gravity[1] = y; gravity[2] = z
+            initialized = true
+            return null
+        }
         val alpha = 0.8f
-
-        gravity[0] =
-            alpha * gravity[0] +
-                    (1f - alpha) * event.values[0]
-
-        gravity[1] =
-            alpha * gravity[1] +
-                    (1f - alpha) * event.values[1]
-
-        gravity[2] =
-            alpha * gravity[2] +
-                    (1f - alpha) * event.values[2]
-
-        val linearX =
-            event.values[0] - gravity[0]
-
-        val linearY =
-            event.values[1] - gravity[1]
-
-        val linearZ =
-            event.values[2] - gravity[2]
-
-        return calculateLinearGForce(
-            x = linearX,
-            y = linearY,
-            z = linearZ,
-        )
+        gravity[0] = alpha * gravity[0] + (1f - alpha) * x
+        gravity[1] = alpha * gravity[1] + (1f - alpha) * y
+        gravity[2] = alpha * gravity[2] + (1f - alpha) * z
+        return magnitude(x - gravity[0], y - gravity[1], z - gravity[2])
     }
+    private fun magnitude(x: Float, y: Float, z: Float): Double =
+        sqrt(x.toDouble() * x + y.toDouble() * y + z.toDouble() * z) / 9.80665
 }

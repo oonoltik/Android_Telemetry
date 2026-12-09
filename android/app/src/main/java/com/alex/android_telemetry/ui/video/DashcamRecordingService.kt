@@ -138,6 +138,7 @@ class DashcamRecordingService : LifecycleService() {
 
         providerFuture.addListener(
             {
+                if (stopping || controller.isRecording()) return@addListener
                 try {
                     val provider = providerFuture.get()
                     val selector = if (cameraType == DashcamCameraType.DRIVER) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA

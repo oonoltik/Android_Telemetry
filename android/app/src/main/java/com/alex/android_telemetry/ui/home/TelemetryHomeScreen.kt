@@ -41,6 +41,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -383,30 +384,20 @@ fun TelemetryHomeScreen(
     }
 
 
-    DisposableEffect(
-        isTripActive,
-        isVideoRecording,
-    ) {
-        if (isTripActive || isVideoRecording) {
-            crashDetectionManager.start { crashEvent ->
-
-                dashcamCrashCoordinator.handleCrashDetected(crashEvent)
-
-                crashAlertText =
-                    crashDetectedLabel + " • ${"%.2f".format(crashEvent.gForce)}g"
-
-                crashAlertVisible = true
-
-                scope.launch {
-                    kotlinx.coroutines.delay(20_000L)
-                    crashAlertVisible = false
-                }
-            }
+    val crashMonitoringActive = isTripActive || isVideoRecording
+    val currentCrashCallback by rememberUpdatedState<(com.alex.android_telemetry.telemetry.crash.CrashEvent) -> Unit>({ crashEvent ->
+        dashcamCrashCoordinator.handleCrashDetected(crashEvent)
+        crashAlertText = crashDetectedLabel + " • ${"%.2f".format(crashEvent.gForce)}g"
+        crashAlertVisible = true
+        scope.launch {
+            kotlinx.coroutines.delay(20_000L)
+            crashAlertVisible = false
         }
-
-        onDispose {
-            crashDetectionManager.stop()
-        }
+    })
+    // Switching video on/off during a trip must not restart the sensor or its filter.
+    DisposableEffect(crashMonitoringActive, crashDetectionManager) {
+        if (crashMonitoringActive) crashDetectionManager.start { currentCrashCallback(it) }
+        onDispose { crashDetectionManager.stop() }
     }
 
 

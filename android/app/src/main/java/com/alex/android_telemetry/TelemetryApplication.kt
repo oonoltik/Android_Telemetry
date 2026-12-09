@@ -1,6 +1,9 @@
 package com.alex.android_telemetry
 
 import android.app.Application
+import android.util.Log
+import androidx.core.content.ContextCompat
+import androidx.work.WorkManager
 import com.alex.android_telemetry.core.di.AppContainer
 import com.alex.android_telemetry.core.di.ServiceLocator
 import com.alex.android_telemetry.core.foreground.NotificationChannels
@@ -23,5 +26,21 @@ class TelemetryApplication : Application() {
         TelemetryDeliveryScheduler(this).scheduleImmediate()
         TelemetryDeliveryScheduler(this).schedulePeriodic()
         FinishRetryScheduler(this).scheduleImmediate()
+        pruneLegacyCompletedWork()
+    }
+
+    private fun pruneLegacyCompletedWork() {
+        val prefs = getSharedPreferences("work_history_maintenance", MODE_PRIVATE)
+        if (prefs.getBoolean("legacy_drain_pruned_v1", false)) return
+        // WorkManager prunes only finished work without unfinished dependents.
+        // Never manipulate its internal database or delete trip/analytics payloads.
+        val operation = WorkManager.getInstance(this).pruneWork()
+        operation.result.addListener({
+            runCatching {
+                operation.result.get()
+                prefs.edit().putBoolean("legacy_drain_pruned_v1", true).apply()
+                Log.i("WorkHistoryMaintenance", "Completed-work pruning succeeded")
+            }.onFailure { Log.w("WorkHistoryMaintenance", "Completed-work pruning failed", it) }
+        }, ContextCompat.getMainExecutor(this))
     }
 }
