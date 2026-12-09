@@ -23,7 +23,6 @@ class TelemetryDeliveryProcessor(
     private val onBatchDelivered: suspend (sessionId: String, route: DeliveryRoute) -> Unit,
     private val clock: Clock = Clock.System,
     private val getPrioritySnapshot: suspend () -> DeliveryPrioritySnapshot,
-    private val onBlockingPriorityIdle: () -> Unit = {},
 ) {
     suspend fun runOnce(): DeliveryRunResult {
         val now = clock.now().toEpochMilliseconds()
@@ -42,7 +41,8 @@ class TelemetryDeliveryProcessor(
         val items = repository.claimNextForDelivery(
             limit = policy.maxBatchCountPerRun,
             prioritySessionIds = prioritySessionIds,
-            pauseNormalQueueOnPriorityMiss = blockingPrioritySessionIds.isNotEmpty(),
+            // Prioritize ready batches, but an unresolved report must not starve other sessions.
+            pauseNormalQueueOnPriorityMiss = false,
         )
         Log.d(
             "TelemetryDelivery",
@@ -55,7 +55,7 @@ class TelemetryDeliveryProcessor(
                     "TelemetryDelivery",
                     "runOnce(): blocking priority idle sessions=$blockingPrioritySessionIds -> schedule drain recheck"
                 )
-                onBlockingPriorityIdle()
+                return DeliveryRunResult.Blocked
             }
             Log.d("TelemetryDelivery", "runOnce(): idle, nothing to deliver")
             return DeliveryRunResult.Idle
@@ -222,5 +222,6 @@ class TelemetryDeliveryProcessor(
 
 sealed interface DeliveryRunResult {
     data object Idle : DeliveryRunResult
+    data object Blocked : DeliveryRunResult
     data class Progress(val deliveredCount: Int) : DeliveryRunResult
 }

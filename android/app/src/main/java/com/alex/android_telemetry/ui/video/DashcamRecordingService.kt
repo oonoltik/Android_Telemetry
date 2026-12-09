@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 
 class DashcamRecordingService : LifecycleService() {
     private lateinit var controller: DashcamRecordingController
+    private var stopping = false
 
     override fun onCreate() {
         super.onCreate()
@@ -39,6 +40,7 @@ class DashcamRecordingService : LifecycleService() {
 
         when (intent?.action) {
             ACTION_START -> {
+                if (stopping) return START_NOT_STICKY
                 val cameraType =
                     runCatching {
                         DashcamCameraType.valueOf(
@@ -72,6 +74,8 @@ class DashcamRecordingService : LifecycleService() {
             }
 
             ACTION_STOP -> {
+                if (stopping) return START_NOT_STICKY
+                stopping = true
                 lifecycleScope.launch {
                     DashcamRecordingStateStore.update(
                         DashcamRecordingState(
@@ -84,7 +88,17 @@ class DashcamRecordingService : LifecycleService() {
 
                     controller.stopRecording()
 
-                    listOf(15, 35, 55, 75, 90, 100).forEach { progress ->
+                    // Keep the service lifecycle alive until CameraX Finalize really
+                    // completes, including the protected post-crash recording window.
+                    var progress = 0
+                    while (controller.isRecording()) {
+                        delay(250)
+                        progress = (progress + 5).coerceAtMost(90)
+                        DashcamRecordingStateStore.update(
+                            DashcamRecordingState(activeCamera = controller.currentCameraType(), isSaving = true, savingProgressPercent = progress)
+                        )
+                    }
+                    listOf(100).forEach { progress ->
                         delay(250)
 
                         DashcamRecordingStateStore.update(
@@ -141,7 +155,7 @@ class DashcamRecordingService : LifecycleService() {
                     driverId = driverId,
                     deviceId = deviceId,
                 ) { state ->
-                    DashcamRecordingStateStore.update(state)
+                    if (!stopping || state.errorMessage != null) DashcamRecordingStateStore.update(state)
 
                     if (!state.isRecording && state.errorMessage != null) {
                         stopForeground(STOP_FOREGROUND_REMOVE)

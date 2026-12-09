@@ -3,6 +3,8 @@ package com.alex.android_telemetry.telemetry.analytics
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
@@ -87,7 +89,7 @@ object OperationalUsage {
             gps = nextGps; gpsStateAt = elapsed
             UsageAnalytics.record("gps_state_changed", trip = id, kind = nextGps)
         }
-        val nextNetwork = when(net?.status) { "validated" -> "validated"; "lost", "unavailable" -> "unavailable"; "available" -> "not_validated"; else -> "unknown" }
+        val nextNetwork = when(net?.status) { "validated" -> "validated"; "lost", "unavailable" -> "unavailable"; "available" -> "not_validated"; else -> readNetworkStatus() }
         if (network != nextNetwork) {
             network?.let { UsageAnalytics.record("network_state_duration", trip = id, kind = it, durationMs = elapsed - networkStateAt) }
             network = nextNetwork; networkStateAt = elapsed
@@ -111,6 +113,13 @@ object OperationalUsage {
             battery = level; batteryAt = elapsed; batteryCharging = charging
         }
     }
+    private fun readNetworkStatus(): String = runCatching {
+        val cm = context?.getSystemService(ConnectivityManager::class.java) ?: return@runCatching "unknown"
+        val active = cm.activeNetwork ?: return@runCatching "unavailable"
+        val caps = cm.getNetworkCapabilities(active) ?: return@runCatching "unknown"
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) "validated" else "not_validated"
+    }.getOrDefault("unknown")
+
     @Synchronized fun end() {
         val id = trip ?: return
         val now = SystemClock.elapsedRealtime()

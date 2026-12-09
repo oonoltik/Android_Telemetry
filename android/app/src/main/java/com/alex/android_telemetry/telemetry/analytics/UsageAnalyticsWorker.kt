@@ -59,11 +59,13 @@ class UsageAnalyticsWorker(context: Context, params: WorkerParameters) : Corouti
                 val accepted = send(TelemetryBackendConfig.EU_BASE_URL, events)
                 if (accepted.isNotEmpty()) UsageAnalytics.ack(device, accepted, primary = true)
                 if (accepted.size != events.size) {
-                    // A fallback ACK is durable on RU but not proof that EU received the data.
-                    val fallbackEvents = UsageAnalytics.batch(device, fallbackOnly = true)
+                    // RU /app/events returns HTTP 200 only after EU commits every ID.
+                    // A queued-only response is HTTP 503 and never removes local data.
+                    // Include old ru_acked rows so existing installations drain as well.
+                    val fallbackEvents = events.filterNot { it.event_id in accepted }
                     val fallbackAck = send(TelemetryBackendConfig.RU_BASE_URL, fallbackEvents)
-                    UsageAnalytics.ack(device, fallbackAck, primary = false)
-                    return@withContext Result.retry()
+                    UsageAnalytics.ack(device, fallbackAck, primary = true)
+                    if (fallbackAck.size != fallbackEvents.size) return@withContext Result.retry()
                 }
             }
             if (UsageAnalytics.batch(device).isEmpty()) Result.success() else Result.retry()

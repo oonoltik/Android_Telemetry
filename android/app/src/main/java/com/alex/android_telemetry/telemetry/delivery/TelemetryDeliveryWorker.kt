@@ -4,6 +4,9 @@ import android.content.Context
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.alex.android_telemetry.telemetry.trips.finish.TripFinishReportBus
 
 class TelemetryDeliveryWorker(
@@ -11,7 +14,9 @@ class TelemetryDeliveryWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = deliveryMutex.withLock { runDelivery() }
+
+    private suspend fun runDelivery(): Result {
         android.util.Log.d(
             "TelemetryWorker",
             "doWork started"
@@ -49,6 +54,13 @@ class TelemetryDeliveryWorker(
                         return Result.success()
                     }
 
+                    is DeliveryRunResult.Blocked -> {
+                        emitPendingFinishReports(graph)
+                        // A single named recheck retries itself rather than spawning a new job.
+                        if (TelemetryDeliveryScheduler.DRAIN_RECHECK_TAG in tags) return Result.retry()
+                        TelemetryDeliveryScheduler(applicationContext).scheduleDrainRecheck()
+                        return Result.success()
+                    }
                     is DeliveryRunResult.Progress -> {
                         deliveredTotal += result.deliveredCount
 
@@ -74,6 +86,7 @@ class TelemetryDeliveryWorker(
 
             Result.success()
         }.getOrElse {
+            if (it is CancellationException) throw it
             Log.e(
                 "TelemetryDelivery",
                 "Worker failed workId=$id runAttemptCount=$runAttemptCount",
@@ -96,5 +109,6 @@ class TelemetryDeliveryWorker(
 
     private companion object {
         const val MAX_RUN_LOOPS = 100
+        val deliveryMutex = Mutex()
     }
 }

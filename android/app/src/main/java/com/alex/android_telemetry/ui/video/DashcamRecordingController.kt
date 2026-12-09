@@ -166,7 +166,7 @@ class DashcamRecordingController(
         )
     }
     fun isRecording(): Boolean {
-        return activeRecording != null
+        return rollingSessionId != null || activeRecording != null
     }
 
     /** User action, independent of surface lifecycle and CameraX recording callbacks. */
@@ -229,12 +229,10 @@ class DashcamRecordingController(
         preview: Preview?,
         cameraType: DashcamCameraType,
     ) {
+        // A rolling session remains active between individual CameraX recordings.
+        if (rollingSessionId != null || activeRecording != null) return
         this.lifecycleOwner = lifecycleOwner
         this.cameraProvider = provider
-
-        if (activeRecording != null) {
-            return
-        }
 
         if (currentCameraType != cameraType) {
             UsageAnalytics.record("camera_selected", camera = cameraType.name.lowercase())
@@ -400,7 +398,7 @@ class DashcamRecordingController(
 
             handler.postDelayed(
                 {
-                    activeRecording?.stop()
+                    activeRecording?.stop() ?: finishRecordingSession()
                 },
                 delayMs,
             )
@@ -411,7 +409,7 @@ class DashcamRecordingController(
         userStopRequested = true
         handler.removeCallbacks(segmentRotationRunnable)
 
-        activeRecording?.stop()
+        activeRecording?.stop() ?: finishRecordingSession()
     }
 
     fun markEmergency() {
@@ -634,44 +632,50 @@ class DashcamRecordingController(
                                 }
                             }
                         } else {
-                            handler.removeCallbacks(segmentRotationRunnable)
-
-                            driverMonitoringEnabledForRecording = false
-
-
-                            cameraProvider?.unbindAll()
-
-                            DriverMonitoringStateStore.updateMode(
-                                DriverMonitoringMode.OFF,
-                            )
-
-                            emitState(isRecording = false)
-
-                            DmsUsageTracker.end()
-                            if (analyticsStartedAt > 0) usage("video_stopped", kind = "user_stop", durationMs = SystemClock.elapsedRealtime() - analyticsStartedAt)
-                            else usage("video_start_failed", kind = "stopped_before_start")
-                            analyticsVideoId = null
-                            analyticsStartedAt = 0L
-                            postFinalSessionStopAndCameraLog(
-                                stoppedAtMs = System.currentTimeMillis(),
-                                stopReason = "user_stop",
-                            )
-
-                            currentTripId = null
-                            currentSessionId = null
-                            rollingSessionId = null
-                            segmentIndex = 0
-                            emergencyMode = false
-                            emergencyKeepRecordingUntilMs = 0L
-
-                            android.util.Log.d(
-                                "DriverMonitoring",
-                                "stopped after video stop: camera unbound, DMS OFF"
-                            )
+                            finishRecordingSession()
                         }
                     }
                 }
             }
+    }
+
+
+    private fun finishRecordingSession() {
+        if (rollingSessionId == null) return
+        handler.removeCallbacks(segmentRotationRunnable)
+
+        driverMonitoringEnabledForRecording = false
+
+
+        cameraProvider?.unbindAll()
+
+        DriverMonitoringStateStore.updateMode(
+            DriverMonitoringMode.OFF,
+        )
+
+        emitState(isRecording = false)
+
+        DmsUsageTracker.end()
+        if (analyticsStartedAt > 0) usage("video_stopped", kind = "user_stop", durationMs = SystemClock.elapsedRealtime() - analyticsStartedAt)
+        else usage("video_start_failed", kind = "stopped_before_start")
+        analyticsVideoId = null
+        analyticsStartedAt = 0L
+        postFinalSessionStopAndCameraLog(
+            stoppedAtMs = System.currentTimeMillis(),
+            stopReason = "user_stop",
+        )
+
+        currentTripId = null
+        currentSessionId = null
+        rollingSessionId = null
+        segmentIndex = 0
+        emergencyMode = false
+        emergencyKeepRecordingUntilMs = 0L
+
+        android.util.Log.d(
+            "DriverMonitoring",
+            "stopped after video stop: camera unbound, DMS OFF"
+        )
     }
 
     private val segmentRotationRunnable =

@@ -2,6 +2,7 @@ package com.alex.android_telemetry.telemetry.delivery
 
 import android.content.Context
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -55,6 +56,8 @@ class TelemetryDeliveryScheduler(
     fun scheduleDrainRecheck(delayMs: Long = 3_000L) {
         val request = OneTimeWorkRequestBuilder<TelemetryDeliveryWorker>()
             .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+            .addTag(DRAIN_RECHECK_TAG)
             .setConstraints(
                 Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -67,7 +70,7 @@ class TelemetryDeliveryScheduler(
             "scheduleDrainRecheck() workId=${request.id} delayMs=$delayMs"
         )
 
-        WorkManager.getInstance(context).enqueue(request)
+        WorkManager.getInstance(context).enqueueUniqueWork(DRAIN_RECHECK_NAME, ExistingWorkPolicy.KEEP, request)
     }
 
     fun schedulePeriodic() {
@@ -89,6 +92,8 @@ class TelemetryDeliveryScheduler(
     }
 
     companion object {
+        internal const val DRAIN_RECHECK_TAG = "telemetry_delivery_drain_recheck_v2"
+        private const val DRAIN_RECHECK_NAME = DRAIN_RECHECK_TAG
         private const val IMMEDIATE_WORK_NAME = "telemetry_delivery_immediate"
         private const val PERIODIC_WORK_NAME = "telemetry_delivery_periodic"
     }

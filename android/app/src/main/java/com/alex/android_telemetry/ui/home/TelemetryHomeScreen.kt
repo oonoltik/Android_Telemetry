@@ -6,7 +6,6 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -56,7 +55,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.alex.android_telemetry.R
 import com.alex.android_telemetry.telemetry.domain.model.TelemetryMode
 import com.alex.android_telemetry.telemetry.domain.model.TripRuntimeState
@@ -1542,7 +1540,6 @@ private fun DashcamBlock(
             }
 
             InlineCameraPreview(
-                useFrontCamera = useFrontCamera,
                 dashcamController = dashcamController,
                 modifier = Modifier
                     .padding(top = 8.dp)
@@ -1780,12 +1777,10 @@ private fun CameraSegmentButton(
 }
 @Composable
 private fun InlineCameraPreview(
-    useFrontCamera: Boolean,
     dashcamController: DashcamRecordingController,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -1876,32 +1871,9 @@ private fun InlineCameraPreview(
             }
         },
         update = { previewView ->
-            val providerFuture =
-                ProcessCameraProvider.getInstance(context)
-
-            providerFuture.addListener(
-                {
-                    try {
-                        val provider = providerFuture.get()
-                        dashcamController.bindPreview(
-                        lifecycleOwner = lifecycleOwner,
-                        provider = provider,
-                        preview = null,
-                        cameraType =
-                            if (useFrontCamera) {
-                                DashcamCameraType.DRIVER
-                            } else {
-                                DashcamCameraType.ROAD
-                            },
-                    )
-
-                        dashcamController.attachPreviewSurface(previewView.surfaceProvider)
-                    } catch (error: Exception) {
-                        android.util.Log.w("DashcamPreview", "Camera preview unavailable", error)
-                    }
-                },
-                ContextCompat.getMainExecutor(context),
-            )
+            // The foreground recording service owns all bound camera use cases.
+            // A view only supplies a surface; it must never change their lifecycle.
+            dashcamController.attachPreviewSurface(previewView.surfaceProvider)
         },
     )
 

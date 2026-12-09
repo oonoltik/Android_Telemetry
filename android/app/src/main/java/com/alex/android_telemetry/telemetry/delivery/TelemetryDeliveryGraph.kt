@@ -88,7 +88,6 @@ class TelemetryDeliveryGraph(
             val runtimeStateStore =
                 com.alex.android_telemetry.telemetry.runtime.PersistentTripRuntimeStateStore(context)
             val finishRetryScheduler = FinishRetryScheduler(context)
-            val deliveryScheduler = TelemetryDeliveryScheduler(context)
             val deliveryDrainPriorityStore = TripDeliveryDrainPriorityStore(context, json)
 
             lateinit var tripRepository: TripRepository
@@ -203,8 +202,9 @@ class TelemetryDeliveryGraph(
                             continue
                         }
 
-                        val checkDue =
-                            nowMs - item.lastServerCheckAtEpochMs >= DRAIN_SERVER_CHECK_INTERVAL_MS
+                        // Older unresolved reports should not generate rapid API polling.
+                        val checkInterval = if (nowMs - item.createdAtEpochMs > 60_000L) 60_000L else DRAIN_SERVER_CHECK_INTERVAL_MS
+                        val checkDue = nowMs - item.lastServerCheckAtEpochMs >= checkInterval
 
                         if (!checkDue) {
                             blockingDrainSessions += item.sessionId
@@ -261,9 +261,6 @@ class TelemetryDeliveryGraph(
                         prioritySessionIds = result,
                         blockingPrioritySessionIds = blockingDrainSessions,
                     )
-                },
-                onBlockingPriorityIdle = {
-                    deliveryScheduler.scheduleDrainRecheck()
                 },
                 onBatchDelivered = { sessionId, route ->
                     deliveryFinishRetryHook.onBatchDelivered(
