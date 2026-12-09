@@ -118,6 +118,7 @@ fun TelemetryHomeScreen(
     deviceId: String,
     tripApi: TripApi,
     currentDriverId: String?,
+    permissionRefreshGeneration: Int,
     onStartTrip: () -> Unit,
     onStopTrip: () -> Unit,
     onDayMonitoringChanged: (Boolean) -> Unit,
@@ -190,34 +191,36 @@ fun TelemetryHomeScreen(
         permissionsRefreshKey++
     }
 
-    permissionsRefreshKey
-
-    val hasFineLocation =
+    val hasFineLocation = remember(context, permissionsRefreshKey, permissionRefreshGeneration) {
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.ACCESS_FINE_LOCATION,
         ) == PackageManager.PERMISSION_GRANTED
+    }
 
-    val hasCoarseLocation =
+    val hasCoarseLocation = remember(context, permissionsRefreshKey, permissionRefreshGeneration) {
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.ACCESS_COARSE_LOCATION,
         ) == PackageManager.PERMISSION_GRANTED
+    }
 
     val hasLocationPermission =
         hasFineLocation || hasCoarseLocation
 
-    val hasCameraPermission =
+    val hasCameraPermission = remember(context, permissionsRefreshKey, permissionRefreshGeneration) {
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CAMERA,
         ) == PackageManager.PERMISSION_GRANTED
+    }
 
-    val hasMicrophonePermission =
+    val hasMicrophonePermission = remember(context, permissionsRefreshKey, permissionRefreshGeneration) {
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
+    }
 
     val openAppSettings = {
         context.startActivity(
@@ -264,6 +267,13 @@ fun TelemetryHomeScreen(
             homeScrollState.animateScrollTo(
                 homeScrollState.maxValue,
             )
+        }
+    }
+
+    LaunchedEffect(dashcamRecordingState.errorMessage) {
+        if (dashcamRecordingState.errorMessage != null) {
+            showCameraPreview = false
+            android.widget.Toast.makeText(context, R.string.home_camera_unavailable, android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
@@ -560,6 +570,7 @@ fun TelemetryHomeScreen(
 
 
             DashcamBlock(
+                permissionRefreshGeneration = permissionRefreshGeneration,
                 isRecording = isVideoRecording,
                 isSaving = isVideoSaving,
                 savingProgressPercent = videoSavingProgressPercent,
@@ -1346,6 +1357,7 @@ private fun RecentTripDot(
 
 @Composable
 private fun DashcamBlock(
+    permissionRefreshGeneration: Int,
     isRecording: Boolean,
     isSaving: Boolean,
     isEmergency: Boolean,
@@ -1386,32 +1398,36 @@ private fun DashcamBlock(
         permissionsRefreshKey++
     }
 
-    val hasFineLocation =
+    val hasFineLocation = remember(context, permissionsRefreshKey, permissionRefreshGeneration) {
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.ACCESS_FINE_LOCATION,
         ) == PackageManager.PERMISSION_GRANTED
+    }
 
-    val hasCoarseLocation =
+    val hasCoarseLocation = remember(context, permissionsRefreshKey, permissionRefreshGeneration) {
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.ACCESS_COARSE_LOCATION,
         ) == PackageManager.PERMISSION_GRANTED
+    }
 
     val hasLocationPermission =
         hasFineLocation || hasCoarseLocation
 
-    val hasCameraPermission =
+    val hasCameraPermission = remember(context, permissionsRefreshKey, permissionRefreshGeneration) {
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CAMERA,
         ) == PackageManager.PERMISSION_GRANTED
+    }
 
-    val hasMicrophonePermission =
+    val hasMicrophonePermission = remember(context, permissionsRefreshKey, permissionRefreshGeneration) {
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
+    }
 
     val openAppSettings = {
         context.startActivity(
@@ -1865,10 +1881,9 @@ private fun InlineCameraPreview(
 
             providerFuture.addListener(
                 {
-                    val provider =
-                        providerFuture.get()
-
-                    dashcamController.bindPreview(
+                    try {
+                        val provider = providerFuture.get()
+                        dashcamController.bindPreview(
                         lifecycleOwner = lifecycleOwner,
                         provider = provider,
                         preview = null,
@@ -1880,9 +1895,10 @@ private fun InlineCameraPreview(
                             },
                     )
 
-                    dashcamController.attachPreviewSurface(
-                        previewView.surfaceProvider,
-                    )
+                        dashcamController.attachPreviewSurface(previewView.surfaceProvider)
+                    } catch (error: Exception) {
+                        android.util.Log.w("DashcamPreview", "Camera preview unavailable", error)
+                    }
                 },
                 ContextCompat.getMainExecutor(context),
             )

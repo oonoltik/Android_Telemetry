@@ -24,7 +24,9 @@ class DriverRepository(
             deviceId = deviceId,
             driverId = driverId,
         )
-        driverIdStore.set(driverId)
+        if (response.status.trim().equals("known_device", ignoreCase = true)) {
+            driverIdStore.set(driverId)
+        }
         return response
     }
 
@@ -38,6 +40,7 @@ class DriverRepository(
             driverId = driverId,
             password = password,
         )
+        check(response.status.trim().equals("ok", ignoreCase = true)) { "Unexpected driver authentication status" }
         driverIdStore.set(driverId)
         return response
     }
@@ -52,6 +55,7 @@ class DriverRepository(
             driverId = driverId,
             password = password,
         )
+        check(response.status.trim().equals("ok", ignoreCase = true)) { "Unexpected driver authentication status" }
         driverIdStore.set(driverId)
         return response
     }

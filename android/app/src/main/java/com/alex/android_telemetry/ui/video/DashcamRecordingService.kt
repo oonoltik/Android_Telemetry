@@ -7,6 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.core.CameraSelector
+import com.alex.android_telemetry.telemetry.analytics.UsageAnalytics
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
@@ -121,10 +124,11 @@ class DashcamRecordingService : LifecycleService() {
 
         providerFuture.addListener(
             {
-                val provider =
-                    providerFuture.get()
-
-                controller.bindPreview(
+                try {
+                    val provider = providerFuture.get()
+                    val selector = if (cameraType == DashcamCameraType.DRIVER) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+                    check(provider.hasCamera(selector)) { "Selected camera is unavailable" }
+                    controller.bindPreview(
                     lifecycleOwner = this,
                     provider = provider,
                     preview = null,
@@ -143,6 +147,13 @@ class DashcamRecordingService : LifecycleService() {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }
+                }
+                } catch (error: Exception) {
+                    Log.e("DashcamRecording", "Unable to start selected camera", error)
+                    UsageAnalytics.record("video_start_failed", trip = tripSessionId, camera = cameraType.name.lowercase(), kind = "camera_unavailable")
+                    DashcamRecordingStateStore.update(DashcamRecordingState(activeCamera = cameraType, errorMessage = "camera_unavailable"))
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
                 }
             },
             ContextCompat.getMainExecutor(this),

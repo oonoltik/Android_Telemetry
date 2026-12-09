@@ -313,9 +313,7 @@ class DashcamRecordingController(
             rebindCameraUseCases()
             startSegment()
         } catch (e: Exception) {
-            usage("video_start_failed", kind = e.javaClass.simpleName)
-            analyticsVideoId = null
-            throw e
+            failRecording(e)
         }
     }
 
@@ -443,6 +441,45 @@ class DashcamRecordingController(
         driverMonitoringAnalyzer.release()
     }
 
+    // A missing/disconnected camera or an unsupported use-case combination must
+    // not terminate the telemetry process, including during segment rotation.
+    private fun failRecording(error: Exception) {
+        Log.e("DashcamRecording", "Camera recording failed", error)
+        handler.removeCallbacks(segmentRotationRunnable)
+        userStopRequested = true
+        driverMonitoringEnabledForRecording = false
+        DriverMonitoringStateStore.updateMode(DriverMonitoringMode.OFF)
+        DmsUsageTracker.end()
+        if (analyticsVideoId != null) {
+            if (analyticsStartedAt > 0L) {
+                usage("video_error", kind = error.javaClass.simpleName)
+                usage("video_stopped", kind = "camera_error", durationMs = SystemClock.elapsedRealtime() - analyticsStartedAt)
+            } else {
+                usage("video_start_failed", kind = error.javaClass.simpleName)
+            }
+        }
+        analyticsVideoId = null
+        analyticsStartedAt = 0L
+        runCatching { cameraProvider?.unbindAll() }
+        runCatching { postFinalSessionStopAndCameraLog(System.currentTimeMillis(), "camera_error") }
+        currentTripId = null
+        currentSessionId = null
+        rollingSessionId = null
+        currentOutputFile = null
+        segmentIndex = 0
+        latestStateCallback?.invoke(DashcamRecordingState(activeCamera = currentCameraType, errorMessage = "camera_unavailable"))
+    }
+
+    private fun startNextSegment(rebind: Boolean = false) {
+        if (userStopRequested || rollingSessionId == null) return
+        try {
+            if (rebind) rebindCameraUseCases()
+            startSegment()
+        } catch (error: Exception) {
+            failRecording(error)
+        }
+    }
+
     private fun startSegment() {
         android.util.Log.d(
             "DashcamRotation",
@@ -561,8 +598,7 @@ class DashcamRecordingController(
 
                                 handler.postDelayed(
                                     {
-                                        rebindCameraUseCases()
-                                        startSegment()
+                                        startNextSegment(rebind = true)
                                     },
                                     500L,
                                 )
@@ -582,24 +618,19 @@ class DashcamRecordingController(
                                                 "Driver camera rebind before next segment segmentIndex=$segmentIndex"
                                             )
 
-                                            rebindCameraUseCases()
-
-                                            handler.postDelayed(
-                                                {
-                                                    android.util.Log.d(
-                                                        "DashcamRotation",
-                                                        "Driver camera start after rebind segmentIndex=$segmentIndex"
-                                                    )
-
-                                                    startSegment()
-                                                },
-                                                250L,
-                                            )
+                                            if (!userStopRequested && rollingSessionId != null) {
+                                                try {
+                                                    rebindCameraUseCases()
+                                                    handler.postDelayed({ startNextSegment() }, 250L)
+                                                } catch (error: Exception) {
+                                                    failRecording(error)
+                                                }
+                                            }
                                         },
                                         150L,
                                     )
                                 } else {
-                                    startSegment()
+                                    startNextSegment()
                                 }
                             }
                         } else {

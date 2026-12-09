@@ -79,6 +79,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var graph: TelemetryAppGraph
     private var foregroundStartedAt = 0L
+    private var permissionRefreshGeneration by mutableStateOf(0)
 
     private val essentialPermissionsLauncher =
         registerForActivityResult(
@@ -87,6 +88,7 @@ class MainActivity : ComponentActivity() {
             result.forEach { (permission, granted) ->
                 UsageAnalytics.record("permission_result", kind = permission.substringAfterLast('.'), result = if (granted) "granted" else "denied")
             }
+            permissionRefreshGeneration++
             Log.d("UI", "essential permissions result=$result")
         }
 
@@ -312,12 +314,13 @@ class MainActivity : ComponentActivity() {
                         deviceId = graph.deviceIdProvider.get(),
                         tripApi = graph.tripApi,
                         currentDriverId = graph.driverRepository.getCurrentDriverId(),
+                        permissionRefreshGeneration = permissionRefreshGeneration,
                         onStartTrip = {
                             com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_start_requested")
                             Log.d("UI", "HOME START BUTTON CLICKED")
                             scope.launch {
                                 try {
-                                    val driverId = driverIdInput.trim().ifEmpty { null }
+                                    val driverId = graph.driverRepository.getCurrentDriverId() ?: return@launch
                                     serviceStarter.startTrip(
                                         deviceId = graph.deviceIdProvider.get(),
                                         driverId = driverId,
@@ -654,6 +657,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        permissionRefreshGeneration++
         foregroundStartedAt = android.os.SystemClock.elapsedRealtime()
         UsageAnalytics.record("app_foreground")
         if (::graph.isInitialized && canEnableDayMonitoring() &&
