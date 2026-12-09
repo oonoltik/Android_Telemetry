@@ -296,7 +296,7 @@
 
     <string name="driver_section_account">Аккаунт</string>
     <string name="driver_delete_account">Удалить аккаунт</string>
-    <string name="driver_setup_footer">Driver setup</string>
+    <string name="driver_setup_footer">Настройка профиля</string>
 
     <string name="driver_password">Пароль</string>
     <string name="driver_password_placeholder">Введите пароль</string>
@@ -507,4 +507,8 @@
     <string name="analytics_switch">Передавать статистику приложения и контроля усталости</string>
     <string name="analytics_disclosure">Статистика включена по умолчанию. Фиксируются использование функций, начало и окончание видеозаписи, тип камеры, время работы, технические ошибки, срабатывания алгоритмов и результаты голосовых предупреждений. Эта аналитика не передаёт кадры камеры, звук или измерения лица. Отключение прекращает сбор и удаляет неотправленную статистику.</string>
     <string name="home_camera_unavailable">Выбранная камера недоступна. Запись телеметрии может продолжаться.</string>
+    <string name="permissions_replay_safe_title">Восстановление поездки</string>
+    <string name="permissions_offline_safe_title">Работа без интернета</string>
+    <string name="permissions_reboot_safe_title">Восстановление после перезагрузки</string>
+    <string name="video_file_size_mb">%1$.1f МБ</string>
 </resources>

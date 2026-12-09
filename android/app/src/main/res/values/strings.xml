@@ -507,4 +507,8 @@ Move the glass carefully — the water reacts to motion and may spill. The fish 
     <string name="analytics_switch">Share usage and driver monitoring statistics</string>
     <string name="analytics_disclosure">Usage analytics is enabled by default. It records feature use, video recording start and stop, camera type, operating time, technical errors, detector trigger counts and alert playback results. This analytics feature sends no camera images, audio or facial measurements. Turn off to stop future collection and discard unsent analytics.</string>
     <string name="home_camera_unavailable">Selected camera is unavailable. Trip telemetry can continue.</string>
+    <string name="permissions_replay_safe_title">Replay-safe</string>
+    <string name="permissions_offline_safe_title">Offline-safe</string>
+    <string name="permissions_reboot_safe_title">Reboot-safe</string>
+    <string name="video_file_size_mb">%1$.1f MB</string>
 </resources>

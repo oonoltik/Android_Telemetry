@@ -122,21 +122,21 @@ fun PermissionsBackgroundScreen(
 
         PermissionsGroup {
             ExplanationRow(
-                title = "Replay-safe",
+                title = stringResource(R.string.permissions_replay_safe_title),
                 subtitle = stringResource(R.string.permissions_replay_safe_subtitle),
             )
 
             PermissionsDivider()
 
             ExplanationRow(
-                title = "Offline-safe",
+                title = stringResource(R.string.permissions_offline_safe_title),
                 subtitle = stringResource(R.string.permissions_offline_safe_subtitle),
             )
 
             PermissionsDivider()
 
             ExplanationRow(
-                title = "Reboot-safe",
+                title = stringResource(R.string.permissions_reboot_safe_title),
                 subtitle = stringResource(R.string.permissions_reboot_safe_subtitle),
             )
         }

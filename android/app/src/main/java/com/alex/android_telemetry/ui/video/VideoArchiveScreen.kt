@@ -1367,16 +1367,9 @@ private fun formatDuration(
     )
 }
 
-private fun formatFileSize(
-    bytes: Long,
-): String {
-    val mb = bytes / 1024.0 / 1024.0
-
-    return String.format(
-        Locale.US,
-        "%.1f MB",
-        mb,
-    )
+@Composable
+private fun formatFileSize(bytes: Long): String {
+    return stringResource(R.string.video_file_size_mb, bytes / 1024.0 / 1024.0)
 }
 
 private fun formatGForce(
