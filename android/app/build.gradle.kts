@@ -24,8 +24,8 @@ android {
         applicationId = "com.alex.android_telemetry"
         minSdk = 24
         targetSdk = 36
-        versionCode = 14
-        versionName = "1.14"
+        versionCode = 15
+        versionName = "1.15"
 
 
 
@@ -41,6 +41,14 @@ android {
             "ANDROID_REGISTER_KEY",
             "\"${project.findProperty("ANDROID_REGISTER_KEY") as String? ?: ""}\""
         )
+    }
+
+    // The app supports switching its UI language independently of the OS.
+    // Deliver both language resources with every Play installation.
+    bundle {
+        language {
+            enableSplit = false
+        }
     }
 
     flavorDimensions += "platform"
