@@ -95,13 +95,30 @@ struct SettingsView: View {
                 // Public Alpha additive fields
                 
                 Section(t(.privacy)) {
-                    Toggle(t(.usageAnalyticsConsent), isOn: Binding(
-                        get: { usageAnalytics.isEnabled },
-                        set: { usageAnalytics.setEnabled($0) }
-                    ))
-                    Text(t(.usageAnalyticsDescription))
+                    // The owner's .dev road-test build needs no analytics switch.
+                    // Keep the explicit preference and privacy disclosure intact.
+                    Text(t(usageAnalytics.isEnabled ? .usageAnalyticsStatusOn : .usageAnalyticsStatusOff))
                         .font(.footnote)
                         .foregroundColor(.secondary)
+
+                    // Public distribution retains a privacy control on a separate
+                    // screen until the legal basis / objection flow is finalized.
+                    if Bundle.main.bundleIdentifier != "com.alexey.TelemetryApp.dev" {
+                        NavigationLink(t(.usageAnalyticsPrivacySettings)) {
+                            Form {
+                                Section {
+                                    Toggle(t(.usageAnalyticsConsent), isOn: Binding(
+                                        get: { usageAnalytics.isEnabled },
+                                        set: { usageAnalytics.setEnabled($0) }
+                                    ))
+                                    Text(t(.usageAnalyticsDescription))
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .navigationTitle(t(.usageAnalyticsPrivacySettings))
+                        }
+                    }
                     if usageAnalytics.storageError {
                         Text(t(.usageAnalyticsStorageError))
                             .font(.footnote)
