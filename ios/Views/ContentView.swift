@@ -599,9 +599,12 @@ struct ContentView: View {
                         _StartStopControlsView(
                             startTitle: t(.start),
                             stopTitle: t(.stop),
-                            canStart: (!sensorManager.isCollectingNow || dashcamManager.allowsManualTripStartDuringVideo) && !sensorManager.driverId.isEmpty,
+                            canStart: !sensorManager.isTripTransitioning && (!sensorManager.isCollectingNow || dashcamManager.allowsManualTripStartDuringVideo) && !sensorManager.driverId.isEmpty,
                             canStop: sensorManager.isCollectingNow && !dashcamManager.shouldBlockTripStopButton && !isStopFlowActive && !stopLockedUntilNextStart,
                             onStart: {
+                                guard !sensorManager.isTripTransitioning else { return }
+                                stopRequestId = UUID()
+                                UsageAnalytics.shared.record("trip_start_requested", kind: "single_trip")
                                 sensorManager.markScreenInteractionInApp()
 
                                 stopLockedUntilNextStart = false
@@ -1125,6 +1128,9 @@ struct ContentView: View {
                     Task {
                         do {
                             try await sensorManager.ensureDriverReadyForAppLaunch()
+                            if trackingMode == .dayMonitoring && sensorManager.isDriverAuthorizedOnThisDevice {
+                                dayMonitoring.restoreIfRequested()
+                            }
                         } catch {
                             let currentDriverId = sensorManager.driverId.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1139,7 +1145,10 @@ struct ContentView: View {
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .manualTripAutoFinishDidTrigger)) { note in
-                    let reason = (note.userInfo?["reason"] as? String) ?? "auto_finish"
+                    guard let session = note.userInfo?["session_id"] as? String,
+                          session == sensorManager.currentSessionId,
+                          sensorManager.isCollectingNow else { return }
+                    let reason = (note.userInfo?["reason"] as? String) ?? "auto_stop"
                     handleAutoStopTriggered(reason: reason)
                 }
                 
@@ -1154,7 +1163,7 @@ struct ContentView: View {
                 .onReceive(NotificationCenter.default.publisher(for: .requestDriverChangeFlow)) { _ in
                     if sensorManager.isCollectingNow {
                         showingDriverSetupAfterForcedStop = true
-                        handleStopPressed()
+                        handleStopPressed(reason: "account_changed")
                     } else {
                         showingDriverSetup = true
                     }
@@ -1477,7 +1486,7 @@ struct ContentView: View {
             return
         }
         lastStopWasAutoFinish = true
-        lastFinishReason = reason
+        lastFinishReason = TripEndReason.canonical(reason)
         lastFinishWasAuto = true
 
         // Не вибрируем на авто
@@ -1522,12 +1531,22 @@ struct ContentView: View {
             self.isStopFlowActive = false
         }
 
-        sensorManager.stopAndDrainUploads { _ in
+        let stoppedSession = sensorManager.currentSessionId
+        let stoppedDevice = sensorManager.deviceIdForDisplay
+        let stoppedOwner = sensorManager.currentTripOwnerDriverId
+        self.stopTripOwnerDriverId = stoppedOwner
+        let stoppedReason = lastFinishReason
+        let stoppedDuration = Double(sensorManager.currentTripElapsedSec)
+        let stoppedAt = ISO8601DateFormatter().string(from: Date())
+        let stoppedMetrics = makeClientTripMetrics(durationSec: stoppedDuration)
+
+        sensorManager.stopAndDrainUploads(reason: stoppedReason) { _ in
             DispatchQueue.main.async {
-                self.stopSessionIdForReport = sensorManager.currentSessionId
+                guard self.stopRequestId == reqId else { return }
+                self.stopSessionIdForReport = stoppedSession
                 self.stopCreatedBatches = sensorManager.createdBatchesCount
 
-                let stats = NetworkManager.shared.getDeliveryStats(sessionId: sensorManager.currentSessionId)
+                let stats = NetworkManager.shared.getDeliveryStats(sessionId: stoppedSession)
                 self.stopDeliveredBatches = stats.euBatches + stats.ruBatches
             }
 
@@ -1539,20 +1558,16 @@ struct ContentView: View {
 
 #endif
 
-            let stopDurationSecSnapshot = Double(sensorManager.currentTripElapsedSec)
-            let stopEndedAtISO = ISO8601DateFormatter().string(from: Date())
-            let clientMetrics = makeClientTripMetrics(durationSec: stopDurationSecSnapshot)
-
             NetworkManager.shared.finishTrip(
-                sessionId: sensorManager.currentSessionId,
-                driverId: tripOwnerDriverId,
-                deviceId: sensorManager.deviceIdForDisplay,
+                sessionId: stoppedSession,
+                driverId: stoppedOwner,
+                deviceId: stoppedDevice,
                 trackingMode: "single_trip",
                 transportMode: nil,
-                clientEndedAt: stopEndedAtISO,
-                tripDurationSec: stopDurationSecSnapshot,
-                finishReason: self.lastFinishReason,
-                clientMetrics: clientMetrics,
+                clientEndedAt: stoppedAt,
+                tripDurationSec: stoppedDuration,
+                finishReason: stoppedReason,
+                clientMetrics: stoppedMetrics,
                 deviceContext: deviceContextSnapshot,
                 tailActivityContext: tailActivityContext
             ) { result in
@@ -1583,6 +1598,7 @@ case .failure(let error):
                         }
                         
                         Task { @MainActor in
+                            guard sensorManager.currentSessionId == stoppedSession, !sensorManager.isCollectingNow else { return }
                             sensorManager.finalizeTripOwnerAfterFinish()
                             sensorManager.applyPendingDriverIdIfNeeded()
                             if showingDriverSetupAfterForcedStop {
@@ -1611,7 +1627,7 @@ case .failure(let error):
     }
 
     // MARK: - Stop flow (Stop → drain → finishTrip) with 5s UX timeout
-    private func handleStopPressed(skipHaptics: Bool = false) {
+    private func handleStopPressed(skipHaptics: Bool = false, reason: String = "manual_stop") {
         // Hard guard: if user somehow can tap again, ignore without vibration
         guard !isStopFlowActive && !stopLockedUntilNextStart else { return }
         if !skipHaptics {
@@ -1619,7 +1635,8 @@ case .failure(let error):
             lastStopWasAutoFinish = false
         }
         
-        lastFinishReason = "manual_stop"
+        lastFinishReason = TripEndReason.canonical(reason)
+        UsageAnalytics.shared.record("trip_stop_requested", tripSessionID: sensorManager.currentSessionId, result: lastFinishReason)
         lastFinishWasAuto = false
         
 
@@ -1676,13 +1693,23 @@ case .failure(let error):
         }
 
         // 2) Останавливаем сенсоры + пытаемся дожать ingest очередь (best-effort)
-        sensorManager.stopAndDrainUploads { _ in
+        let stoppedSession = sensorManager.currentSessionId
+        let stoppedDevice = sensorManager.deviceIdForDisplay
+        let stoppedOwner = sensorManager.currentTripOwnerDriverId
+        self.stopTripOwnerDriverId = stoppedOwner
+        let stoppedReason = lastFinishReason
+        let stoppedDuration = Double(sensorManager.currentTripElapsedSec)
+        let stoppedAt = ISO8601DateFormatter().string(from: Date())
+        let stoppedMetrics = makeClientTripMetrics(durationSec: stoppedDuration)
+
+        sensorManager.stopAndDrainUploads(reason: stoppedReason) { _ in
             // IMPORTANT: re-snapshot AFTER stopAll()->flushBuffersNow() had a chance to create the final batch
             DispatchQueue.main.async {
-                self.stopSessionIdForReport = sensorManager.currentSessionId
+                guard self.stopRequestId == reqId else { return }
+                self.stopSessionIdForReport = stoppedSession
                 self.stopCreatedBatches = sensorManager.createdBatchesCount
 
-                let stats = NetworkManager.shared.getDeliveryStats(sessionId: sensorManager.currentSessionId)
+                let stats = NetworkManager.shared.getDeliveryStats(sessionId: stoppedSession)
                 self.stopDeliveredBatches = stats.euBatches + stats.ruBatches
             }
 
@@ -1695,22 +1722,16 @@ case .failure(let error):
 
 #endif
 
-            let stopDurationSecSnapshot = Double(sensorManager.currentTripElapsedSec)
-            let stopEndedAtISO = ISO8601DateFormatter().string(from: Date())
-            let clientMetrics = makeClientTripMetrics(durationSec: stopDurationSecSnapshot)
-            let tripOwnerDriverId = sensorManager.currentTripOwnerDriverId
-            self.stopTripOwnerDriverId = tripOwnerDriverId
-
             NetworkManager.shared.finishTrip(
-                sessionId: sensorManager.currentSessionId,
-                driverId: tripOwnerDriverId,
-                deviceId: sensorManager.deviceIdForDisplay,
+                sessionId: stoppedSession,
+                driverId: stoppedOwner,
+                deviceId: stoppedDevice,
                 trackingMode: "single_trip",
                 transportMode: nil,
-                clientEndedAt: stopEndedAtISO,
-                tripDurationSec: stopDurationSecSnapshot,
-                finishReason: self.lastFinishReason,
-                clientMetrics: clientMetrics,
+                clientEndedAt: stoppedAt,
+                tripDurationSec: stoppedDuration,
+                finishReason: stoppedReason,
+                clientMetrics: stoppedMetrics,
                 deviceContext: deviceContextSnapshot,
                 tailActivityContext: tailActivityContext
             ) { result in
@@ -1740,6 +1761,7 @@ case .failure(let error):
                             await dashcamManager.restoreImplicitTripAfterManualTripStopIfNeeded()
                         }
                         Task { @MainActor in
+                            guard sensorManager.currentSessionId == stoppedSession, !sensorManager.isCollectingNow else { return }
                             sensorManager.finalizeTripOwnerAfterFinish()
                             sensorManager.applyPendingDriverIdIfNeeded()
                             if showingDriverSetupAfterForcedStop {

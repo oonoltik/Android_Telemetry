@@ -47,6 +47,7 @@ final class ManualTripAutoFinish {
             let now = Date()
 
             Task { @MainActor in
+                guard self.isRunning else { return }
                 let currentSpeed = currentSpeedKmh()
 
                 // Если телефон/машина снова движется заметно — сбрасываем кандидат на автофиниш.
@@ -91,15 +92,8 @@ final class ManualTripAutoFinish {
 
 #endif
                         DispatchQueue.main.async {
+                            guard self.isRunning, self.isAutoStoppingNow else { return }
                             onAutoStop()
-
-                            NotificationCenter.default.post(
-                                name: .manualTripAutoFinishDidTrigger,
-                                object: nil,
-                                userInfo: [
-                                    "reason": "auto_finish"
-                                ]
-                            )
                         }
                     }
                 }

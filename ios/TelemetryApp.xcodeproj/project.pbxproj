@@ -60,6 +60,7 @@
 		F56EE84A2F2B54FC008E6576 /* TripConfigView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F56EE8492F2B54FC008E6576 /* TripConfigView.swift */; };
 		F57D59482F6D65E700450312 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F57D59472F6D65E700450312 /* PrivacyInfo.xcprivacy */; };
 		F57FB91A2EEADC82002BC621 /* SensorManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F57FB9192EEADC66002BC621 /* SensorManager.swift */; };
+		A11226121000000000000001 /* UsageAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11226121000000000000002 /* UsageAnalytics.swift */; };
 		F57FB91E2EEAE76D002BC621 /* NetworkManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F57FB9172EEADBA5002BC621 /* NetworkManager.swift */; };
 		F57FB9202EEAEC09002BC621 /* models.swift in Sources */ = {isa = PBXBuildFile; fileRef = F57FB91F2EEAEBF6002BC621 /* models.swift */; };
 		F57FB9242EEB2721002BC621 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F57FB9232EEB259A002BC621 /* SettingsView.swift */; };
@@ -146,6 +147,7 @@
 		F57FB8DA2EEAC360002BC621 /* TelemetryApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TelemetryApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F57FB8E72EEAC360002BC621 /* TelemetryAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = TelemetryAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		F57FB8F12EEAC360002BC621 /* TelemetryAppUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = TelemetryAppUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A11226121000000000000002 /* UsageAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageAnalytics.swift; sourceTree = "<group>"; };
 		F57FB9172EEADBA5002BC621 /* NetworkManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkManager.swift; sourceTree = "<group>"; };
 		F57FB9192EEADC66002BC621 /* SensorManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensorManager.swift; sourceTree = "<group>"; };
 		F57FB91F2EEAEBF6002BC621 /* models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = models.swift; sourceTree = "<group>"; };
@@ -337,6 +339,7 @@
 				F51CC9752F178B2300926111 /* AuthManager.swift */,
 				F51CC9732F178AFA00926111 /* KeychainStore.swift */,
 				F552E9C92F851C2100CBC4D3 /* NetworkManager+Dashcam.swift */,
+				A11226121000000000000002 /* UsageAnalytics.swift */,
 				F57FB9172EEADBA5002BC621 /* NetworkManager.swift */,
 			);
 			path = Networking;
@@ -545,6 +548,7 @@
 				F51BB51A2F9969370057C496 /* LogEvent.swift in Sources */,
 				F56EE8482F2B54BE008E6576 /* TripConfigModels.swift in Sources */,
 				F532A1682F66A1F40083C8BF /* LocalizationKey.swift in Sources */,
+				A11226121000000000000001 /* UsageAnalytics.swift in Sources */,
 				F57FB91E2EEAE76D002BC621 /* NetworkManager.swift in Sources */,
 				F507E2F72F24E3D000F8D50E /* WaterGlassView.swift in Sources */,
 				F532A1662F66A1E60083C8BF /* LanguageManager.swift in Sources */,

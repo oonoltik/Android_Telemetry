@@ -65,6 +65,7 @@ struct TelemetryAppApp: App {
     init() {
         // 🔹 Однократная инициализация глобального состояния
         SensorManager.shared.configure()
+        UsageAnalytics.shared.configure(deviceID: SensorManager.shared.deviceIdForDisplay)
         let stack = Self.makeDashcamStack(sensorManager: SensorManager.shared)
             _dashcamManager = StateObject(wrappedValue: stack.0)
             self.archiveStore = stack.1
@@ -77,12 +78,15 @@ struct TelemetryAppApp: App {
                 .environmentObject(dayMonitoring)
                 .environmentObject(languageManager)
                 .environmentObject(dashcamManager)
+                .onAppear { UsageAnalytics.shared.phaseChanged("app_foreground") }
                 .onChange(of: scenePhase) { phase in
                     switch phase {
                     case .background:
+                        UsageAnalytics.shared.phaseChanged("app_background")
                         dashcamManager.applicationWillResignActive()
 
                     case .active:
+                        UsageAnalytics.shared.phaseChanged("app_foreground")
                         dashcamManager.applicationDidBecomeActive()
 
                     case .inactive:

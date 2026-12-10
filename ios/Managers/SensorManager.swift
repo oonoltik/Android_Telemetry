@@ -31,82 +31,50 @@ final class SensorManager: NSObject, ObservableObject {
     }
     func startImplicitTrip() async throws {
         if !isCollectingNow {
+            guard !isTripTransitioning else {
+                throw NSError(domain: "TripLifecycle", code: 1)
+            }
+            setTripContext(trackingMode: "single_trip", transportMode: "unknown")
             startCollecting()
         }
+        guard isCollectingNow else { throw NSError(domain: "TripLifecycle", code: 2) }
     }
 
     func finishImplicitTrip(reason: String = TripFinishReason.userStop.rawValue) async {
-        let sessionIdSnapshot = currentSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sessionIdSnapshot.isEmpty else { return }
-
-        let driverIdSnapshot = currentTripOwnerDriverId
-        let deviceIdSnapshot = deviceIdForDisplay
-        let deviceContextSnapshot = makeDeviceContextPayload()
-        let tailActivityContextSnapshot = makeTailActivityContext(windowSec: 120.0)
-
-        if !isCollectingNow {
-            let endedAtISO = ISO8601DateFormatter().string(from: Date())
-            let durationSnapshot = Double(currentTripElapsedSec)
-            let clientMetrics = makeClientTripMetricsForFinish(durationSec: durationSnapshot)
-
-            await withCheckedContinuation { continuation in
-                NetworkManager.shared.finishTrip(
-                    sessionId: sessionIdSnapshot,
-                    driverId: driverIdSnapshot,
-                    deviceId: deviceIdSnapshot,
-                    trackingMode: "single_trip",
-                    transportMode: nil,
-                    clientEndedAt: endedAtISO,
-                    tripDurationSec: durationSnapshot,
-                    finishReason: reason,
-                    clientMetrics: clientMetrics,
-                    deviceContext: deviceContextSnapshot,
-                    tailActivityContext: tailActivityContextSnapshot
-                ) { _ in
-                    Task { @MainActor in
-                        self.finalizeTripOwnerAfterFinish()
-                        self.applyPendingDriverIdIfNeeded()
-                        continuation.resume()
-                    }
-                }
-            }
-            return
-        }
+        guard isCollectingNow, !isTripTransitioning else { return }
+        let session = currentSessionId
+        let owner = currentTripOwnerDriverId
+        let device = deviceIdForDisplay
+        let mode = trackingMode
+        let transport = transportMode
+        let duration = Double(currentTripElapsedSec)
+        let endedAt = ISO8601DateFormatter().string(from: Date())
+        let metrics = makeClientTripMetricsForFinish(durationSec: duration)
+        let context = makeDeviceContextPayload()
+        let tail = makeTailActivityContext(windowSec: 120.0)
+        let canonical = TripEndReason.canonical(reason)
 
         await withCheckedContinuation { continuation in
-            self.stopAndDrainUploads { _ in
-                let endedAtISO = ISO8601DateFormatter().string(from: Date())
-                let durationSnapshot = Double(self.currentTripElapsedSec)
-                let clientMetrics = self.makeClientTripMetricsForFinish(durationSec: durationSnapshot)
-
+            stopAndDrainUploads(reason: canonical) { _ in
                 NetworkManager.shared.finishTrip(
-                    sessionId: sessionIdSnapshot,
-                    driverId: driverIdSnapshot,
-                    deviceId: deviceIdSnapshot,
-                    trackingMode: "single_trip",
-                    transportMode: nil,
-                    clientEndedAt: endedAtISO,
-                    tripDurationSec: durationSnapshot,
-                    finishReason: reason,
-                    clientMetrics: clientMetrics,
-                    deviceContext: deviceContextSnapshot,
-                    tailActivityContext: tailActivityContextSnapshot
+                    sessionId: session, driverId: owner, deviceId: device,
+                    trackingMode: mode, transportMode: transport,
+                    clientEndedAt: endedAt, tripDurationSec: duration,
+                    finishReason: canonical, clientMetrics: metrics,
+                    deviceContext: context, tailActivityContext: tail
                 ) { _ in
                     Task { @MainActor in
-                        self.finalizeTripOwnerAfterFinish()
-                        self.applyPendingDriverIdIfNeeded()
+                        if self.currentSessionId == session && !self.isCollectingNow {
+                            self.finalizeTripOwnerAfterFinish()
+                            self.applyPendingDriverIdIfNeeded()
+                        }
                         continuation.resume()
                     }
                 }
             }
         }
     }
-    
-    
-    
-    
 
-    
     // TEST ONLY: frozen config for current trip
     private var activeTripConfig: TripConfig?
     
@@ -212,6 +180,7 @@ final class SensorManager: NSObject, ObservableObject {
     private var lastBrakeInTurnAt: Date? = nil
     
     private var stopInProgress: Bool = false
+    @Published private(set) var isTripTransitioning = false
     var suppressAutoFinishWhileDashcamActive: Bool = false {
         didSet {
             manualAutoFinish.suppressAutoFinishWhileDashcamActive = suppressAutoFinishWhileDashcamActive
@@ -489,7 +458,13 @@ final class SensorManager: NSObject, ObservableObject {
         let trimmed = driverId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw NSError(domain: "Driver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Driver ID is empty"]) }
         guard !password.isEmpty else { throw NSError(domain: "Driver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Password is empty"]) }
-        try await NetworkManager.shared.driverRegister(deviceId: self.deviceId, driverId: trimmed, password: password)
+        do {
+            try await NetworkManager.shared.driverRegister(deviceId: self.deviceId, driverId: trimmed, password: password)
+            UsageAnalytics.shared.record("account_auth_result", kind: "register", result: "ok")
+        } catch {
+            UsageAnalytics.shared.record("account_auth_result", kind: "register", result: "error")
+            throw error
+        }
         DispatchQueue.main.async {
             self.updateDriverId(trimmed)
             self.isDriverAuthorizedOnThisDevice = true
@@ -503,7 +478,13 @@ final class SensorManager: NSObject, ObservableObject {
         let trimmed = driverId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw NSError(domain: "Driver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Driver ID is empty"]) }
         guard !password.isEmpty else { throw NSError(domain: "Driver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Password is empty"]) }
-        try await NetworkManager.shared.driverLogin(deviceId: self.deviceId, driverId: trimmed, password: password)
+        do {
+            try await NetworkManager.shared.driverLogin(deviceId: self.deviceId, driverId: trimmed, password: password)
+            UsageAnalytics.shared.record("account_auth_result", kind: "login", result: "ok")
+        } catch {
+            UsageAnalytics.shared.record("account_auth_result", kind: "login", result: "error")
+            throw error
+        }
         DispatchQueue.main.async {
             self.updateDriverId(trimmed)
             self.isDriverAuthorizedOnThisDevice = true
@@ -559,7 +540,7 @@ final class SensorManager: NSObject, ObservableObject {
         }
 
         if isCollectingNow {
-            stopAll()
+            stopAll(reason: "account_changed")
         }
 
         try await NetworkManager.shared.deleteAccount(
@@ -1501,6 +1482,7 @@ if self.debugPrintsEnabled {
 
 
     func startCollecting() {
+        guard !stopInProgress else { return }
         // 0) Защита от повторного Start: НЕ пересоздаём sessionId и НЕ сбрасываем буферы
         if isCollectingNow {
             #if DEBUG
@@ -1523,6 +1505,7 @@ if self.debugPrintsEnabled {
 
         sessionId = UUID().uuidString
         activeTripDriverId = resolvedDriverId()
+        UsageAnalytics.shared.record("trip_started", tripSessionID: sessionId, kind: trackingMode)
         
 #if DEBUG
 
@@ -1551,9 +1534,9 @@ if self.debugPrintsEnabled {
         sessionStartedAt = Date()
         sessionEndedAt = nil
         
-        DispatchQueue.main.async {
-            self.isCollectingNow = true
-        }
+        // Start is called on the main actor. Claim ownership before any
+        // subsequent camera or activity callback can start a second session.
+        self.isCollectingNow = true
 
         tripStartedAt = Date()
                 
@@ -1565,7 +1548,8 @@ if self.debugPrintsEnabled {
         manualAutoFinish.stop()
         manualAutoFinish.suppressAutoFinishWhileDashcamActive = suppressAutoFinishWhileDashcamActive
 
-        if self.trackingMode != "auto" {
+        if self.trackingMode != "auto" && self.trackingMode != "day_monitoring" {
+            let sessionAtStart = sessionId
             manualAutoFinish.start(
                 currentSpeedKmh: { [weak self] in
                     self?.currentSpeedKmhForAutoFinish ?? 0
@@ -1573,7 +1557,9 @@ if self.debugPrintsEnabled {
                 onAutoStop: { [weak self] in
                     guard let self else { return }
                     Task { @MainActor in
-                        self.stopAll()
+                        guard self.isCollectingNow, self.currentSessionId == sessionAtStart else { return }
+                        NotificationCenter.default.post(name: .manualTripAutoFinishDidTrigger,
+                            object: nil, userInfo: ["reason": "auto_stop", "session_id": sessionAtStart])
                     }
                 }
             )
@@ -1890,7 +1876,7 @@ if self.debugPrintsEnabled {
 
 
     /// UI currently calls stopAll() before NetworkManager.finishTrip(...)
-    func stopAll() {
+    func stopAll(reason: String = "unknown") {
         if !isCollectingNow {
             #if DEBUG
             print("[Session] Stop ignored: not collecting.")
@@ -1920,6 +1906,9 @@ if self.debugPrintsEnabled {
         }
 
         flushBuffersNow(enqueueAndWait: true, waitTimeoutSec: 0.8)
+        UsageAnalytics.shared.record("trip_stopped", tripSessionID: sessionId,
+            kind: trackingMode, result: TripEndReason.canonical(reason),
+            durationMS: Int64(max(0, currentTripElapsedSec)) * 1000)
 
         applyStoppedStateImmediately()
 
@@ -1927,21 +1916,26 @@ if self.debugPrintsEnabled {
         lastDistanceLoc = nil
     }
 
-    func stopAndDrainUploads(completion: @escaping (Bool) -> Void) {
+    func stopAndDrainUploads(reason: String = "unknown", completion: @escaping (Bool) -> Void) {
         let t0 = Date()
 
         if stopInProgress {
             #if DEBUG
             print("[STOP] ignored: stop already in progress")
             #endif
+            DispatchQueue.main.async { completion(false) }
             return
         }
         stopInProgress = true
-        defer { stopInProgress = false }
-
+        isTripTransitioning = true
+        let finish: (Bool) -> Void = { [weak self] drained in
+            self?.stopInProgress = false
+            self?.isTripTransitioning = false
+            completion(drained)
+        }
 
         // 1) Останавливаем сенсоры + ставим последний batch в очередь
-        stopAll()
+        stopAll(reason: reason)
 
         let t0a = Date()
         #if DEBUG
@@ -1958,7 +1952,7 @@ if self.debugPrintsEnabled {
             print("[STOP] offline -> skip drain/finish; keep pending. dt=\(Date().timeIntervalSince(t0))s")
             #endif
             DispatchQueue.main.async {
-                completion(false)
+                finish(false)
             }
             return
         }
@@ -1980,7 +1974,7 @@ if self.debugPrintsEnabled {
             }
 
             DispatchQueue.main.async {
-                completion(drained)
+                finish(drained)
             }
         }
     }
@@ -4600,7 +4594,7 @@ if self.debugPrintsEnabled {
             
             let batch = TelemetryBatch(
                 device_id: self.deviceId,
-                driver_id: self.resolvedDriverId(),
+                driver_id: self.currentTripOwnerDriverId,
                 session_id: self.sessionId,
                 timestamp: self.isoFormatter.string(from: Date()),
 
@@ -4848,6 +4842,7 @@ extension SensorManager: CLLocationManagerDelegate {
 extension SensorManager {
     @MainActor
     func clearLocalAppData() {
+        UsageAnalytics.shared.setEnabled(false)
         if isCollectingNow {
             stopAll()
         }

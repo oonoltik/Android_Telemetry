@@ -387,3 +387,25 @@ enum TripSource: String, Codable {
 }
 
 
+
+/// Shared Android/iOS wire vocabulary. Platform-specific termination causes
+/// without an equivalent are not mislabeled as a process restart.
+enum TripEndReason: String, CaseIterable {
+    case manualStop = "manual_stop"
+    case autoStop = "auto_stop"
+    case monitoringDisabled = "monitoring_disabled"
+    case accountChanged = "account_changed"
+    case recoveryStop = "recovery_stop"
+    case processRestart = "process_restart"
+    case unknown
+
+    static func canonical(_ value: String?) -> String {
+        guard let value else { return unknown.rawValue }
+        if let reason = Self(rawValue: value) { return reason.rawValue }
+        switch value {
+        case "user_stop", "video_stop", "manual_takeover": return manualStop.rawValue
+        case "auto_finish", "day_monitoring_auto_finish", "server_idle_timeout": return autoStop.rawValue
+        default: return unknown.rawValue
+        }
+    }
+}

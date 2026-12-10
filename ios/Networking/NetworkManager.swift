@@ -72,11 +72,11 @@ final class NetworkManager {
     private let euFastFailTimeout: TimeInterval = 8.0
 
     // ingest retry policy (short retry for a single request chain)
-    private let maxRetries: Int = 4
+    private let maxRetries: Int = 1 // one authentication refresh only; transport retries use the queue
     private let baseBackoff: TimeInterval = 1.0
 
     // finishTrip retry policy (short retry, then pending)
-    private let finishMaxRetries: Int = 3
+    private let finishMaxRetries: Int = 1 // one authentication refresh; other retries use recovery
 
     // MARK: - Logging hook
 
@@ -99,6 +99,10 @@ final class NetworkManager {
 
     private let sendQueue = DispatchQueue(label: "drivetelemetry.network.sendqueue")
     private var isUploading = false
+    private var ingestRetrySchedule = TelemetryRetrySchedule()
+    private var ingestNetworkAvailable = true
+    private var ingestRetryWake: DispatchWorkItem?
+    private var ingestRetryWakeGeneration = UUID()
     
     struct PendingIngestItem: Codable {
         let id: String          // UUID string
@@ -133,8 +137,9 @@ final class NetworkManager {
     
     
 
-    /// Max number of pending ingest items kept (disk + memory). Hard cap.
+    /// Soft pressure threshold. Never delete unacknowledged telemetry to enforce it.
     private let maxPendingBatches = 3000
+    private var queuePressureReported = false
 
     /// Directory for persisted ingest queue files.
     private lazy var ingestQueueDir: URL = {
@@ -187,11 +192,15 @@ final class NetworkManager {
 
         var items: [PendingIngestItem] = []
         for f in files where f.pathExtension.lowercased() == "json" {
-            guard let data = try? Data(contentsOf: f),
-                  let item = try? JSONDecoder().decode(PendingIngestItem.self, from: data)
-            else {
-                // If a file is corrupted, delete it to prevent endless loops
-                try? fm.removeItem(at: f)
+            guard let data = try? Data(contentsOf: f) else {
+                logHandler?("[IngestQueue] unreadable file retained")
+                continue
+            }
+            guard let item = try? JSONDecoder().decode(PendingIngestItem.self, from: data) else {
+                let rejected = ingestQueueDir.appendingPathComponent("rejected", isDirectory: true)
+                try? fm.createDirectory(at: rejected, withIntermediateDirectories: true)
+                do { try fm.moveItem(at: f, to: rejected.appendingPathComponent(f.lastPathComponent)) }
+                catch { logHandler?("[IngestQueue] malformed file retained") }
                 continue
             }
             items.append(item)
@@ -228,32 +237,23 @@ final class NetworkManager {
     /// Enforce hard cap on persisted queue: drop oldest on disk (and from RAM if already loaded).
     private func enforceIngestQueueCapIfNeeded() {
         dispatchPrecondition(condition: .onQueue(sendQueue))
-
-        // 1) Read all persisted files
-        var items = loadPersistedIngestQueue()
-        guard items.count > maxPendingBatches else { return }
-#if DEBUG
-        print("[QUEUE CAP] persisted=\(items.count) > \(maxPendingBatches). Dropping oldest…")
-#endif
-
-
-        let overflow = items.count - maxPendingBatches
-        let toDrop = items.prefix(overflow)
-
-        for item in toDrop {
-            removePersistedIngestItem(id: item.id)
-            // Also remove from in-memory pending if present
-            pending.removeAll { $0.0.id == item.id }
+        // Preserve old and new packets. This is a soft pressure warning until the
+        // disk-backed bounded working-set policy is validated.
+        guard pending.count >= maxPendingBatches, !queuePressureReported else { return }
+        queuePressureReported = true
+        logHandler?("[IngestQueue] storage pressure: pending=\(pending.count), threshold=\(maxPendingBatches); no data deleted")
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .telemetryQueuePressure,
+                object: nil, userInfo: ["count": self.maxPendingBatches])
         }
-
-        logHandler?("[IngestQueue] overflow cap=\(maxPendingBatches) dropped=\(overflow)")
     }
-
 
     // MARK: - Finish pending store (persisted)
 
     private let finishQueue = DispatchQueue(label: "NetworkManager.finishQueue")
     private let pendingFinishKey = "pending_trip_finishes_v1"
+    private var finishRecoveryRunning = false
+    private var activeFinishSessions = Set<String>()
     
     // MARK: - Finish completed guard (in-memory, NOT affecting ingest queue)
 
@@ -317,6 +317,8 @@ final class NetworkManager {
             }
         }
         
+        if pendingFinishCount() > 0 { scheduleRecovery(reason: "app launch") }
+
         // Restore persisted glass-game queue from disk
         let restoredGame = loadPersistedGlassGameQueue()
 
@@ -339,17 +341,20 @@ final class NetworkManager {
 
     private func startNetworkMonitor() {
         // Default to "satisfied" until we get the first callback.
-        lastPathSatisfied = true
+        lastPathSatisfied = false
 
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let satisfied = (path.status == .satisfied)
 
             // Trigger only on transition: offline -> online
-            if satisfied && !self.lastPathSatisfied {
-                self.scheduleRecovery(reason: "network restored")
+            let restored = satisfied && !self.lastPathSatisfied
+            self.sendQueue.async {
+                self.ingestNetworkAvailable = satisfied
+                if restored { self.ingestRetrySchedule.reset() }
+                self.kickoffIfNeeded()
             }
-
+            if restored { self.scheduleRecovery(reason: "network restored") }
             self.lastPathSatisfied = satisfied
         }
 
@@ -357,48 +362,33 @@ final class NetworkManager {
     }
 
     private func scheduleRecovery(reason: String) {
-        recoveryQueue.async { [weak self] in
-            guard let self else { return }
-
-            let now = Date()
-
-            // anti-debounce: minimum interval between recoveries
-            if now.timeIntervalSince(self.lastRecoveryAt) < self.recoveryMinInterval { return }
-            if self.recoveryScheduled { return }
-
+        recoveryQueue.async {
+            guard !self.recoveryScheduled else { return }
             self.recoveryScheduled = true
-            self.lastRecoveryAt = now
-
-            // Coalesce multiple triggers into one short-delayed run.
-            self.recoveryQueue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self else { return }
-                self.recoveryScheduled = false
-
-                // 1) drain glass-game queue
+            let delay = max(0.4, self.recoveryMinInterval - Date().timeIntervalSince(self.lastRecoveryAt))
+            self.recoveryQueue.asyncAfter(deadline: .now() + delay) {
+                self.lastRecoveryAt = Date()
+                guard self.pathMonitor.currentPath.status == .satisfied else {
+                    self.recoveryScheduled = false
+                    return
+                }
                 self.drainGlassGameQueue()
-
-                // 2) wait for ingest queue to drain, then 3) retry pending finishes
-                self.drainIngestQueue { _ in
-                    
-                    self.retryPendingFinishes { remaining, lastErr in
+                self.retryPendingFinishes { remaining, lastErr in
+                    self.recoveryQueue.async {
+                        self.recoveryScheduled = false
                         if remaining > 0 {
-                            // ✅ батчи ещё не догнались — повторим чуть позже
-                            self.recoveryQueue.asyncAfter(deadline: .now() + 1.5) {
-                                self.scheduleRecovery(reason: "pending finishes remaining=\(remaining)")
+                            self.recoveryQueue.asyncAfter(deadline: .now() + 10) {
+                                self.scheduleRecovery(reason: "pending finishes")
                             }
                         }
-
-                        if let lastErr = lastErr {
-                            self.logHandler?("[Recovery] pending finishes retried; remaining=\(remaining); lastError=\(lastErr); reason=\(reason)")
-                        } else {
-                            self.logHandler?("[Recovery] pending finishes retried; remaining=\(remaining); reason=\(reason)")
+                        if let lastErr {
+                            self.logHandler?("[Recovery] pending finishes=\(remaining); \(lastErr)")
                         }
                     }
                 }
             }
         }
     }
-
 
     // MARK: - EU primary + RU fallback
 
@@ -683,38 +673,52 @@ final class NetworkManager {
 
 
     private func kickoffIfNeeded() {
-        guard !isUploading, !pending.isEmpty else { return }
+        dispatchPrecondition(condition: .onQueue(sendQueue))
+        guard !isUploading else { return }
+        ingestRetryWake?.cancel()
+        ingestRetryWake = nil
+        ingestRetryWakeGeneration = UUID()
+        guard ingestNetworkAvailable, !pending.isEmpty else { return }
 
         sortPendingQueueByPriorityLocked()
+        let now = Date()
+        let ids = pending.map { $0.0.id }
+        guard let index = ingestRetrySchedule.firstReadyIndex(ids: ids, now: now) else {
+            let next = ingestRetrySchedule.nextWake(ids: ids) ?? now
+            let generation = ingestRetryWakeGeneration
+            let wake = DispatchWorkItem { [weak self] in
+                guard let self, self.ingestRetryWakeGeneration == generation else { return }
+                self.kickoffIfNeeded()
+            }
+            ingestRetryWake = wake
+            sendQueue.asyncAfter(deadline: .now() + max(0.1, next.timeIntervalSinceNow), execute: wake)
+            return
+        }
 
         isUploading = true
-        let (item, completion) = pending.removeFirst()
-
-        /// Completion is intended for UI signaling only.
-        /// Heavy work must NOT be done here (called on main thread).
-
+        let (item, completion) = pending.remove(at: index)
         performUpload(batch: item.batch, attempt: 0) { [weak self] result in
             guard let self else { return }
-
-            // 1) Notify caller (if any) — on main queue
             if let completion {
-                DispatchQueue.main.async {
-                    completion(result)
-                }
+                DispatchQueue.main.async { completion(result) }
             }
-
-            // 2) Queue bookkeeping + disk cleanup
             self.sendQueue.async {
-                if case .success = result {
+                switch result {
+                case .success:
+                    self.ingestRetrySchedule.acknowledge(id: item.id)
                     self.removePersistedIngestItem(id: item.id)
+                case .failure:
+                    // Keep the original batch_id and sequence. A failed item cannot
+                    // starve other eligible items, and does not require an app restart.
+                    self.ingestRetrySchedule.deferRetry(id: item.id, now: Date())
+                    self.pending.append((item, nil))
                 }
                 self.isUploading = false
+                if self.pending.count < self.maxPendingBatches { self.queuePressureReported = false }
                 self.kickoffIfNeeded()
             }
         }
     }
-
-
 
     func ensureBearerWithFallback(deviceId: String) async throws -> String {
         do {
@@ -803,16 +807,6 @@ if attempt == 0 {
                         switch result {
                             
                         case .failure(let netErr):
-                            if attempt < self.maxRetries {
-                                
-                                self.scheduleRetry(
-                                    attempt: attempt,
-                                    reason: String(describing: netErr)
-                                ) {
-                                    self.performUpload(batch: batch, attempt: attempt + 1, completion: completion)
-                                }
-                                return
-                            }
                             DispatchQueue.main.async { completion(.failure(netErr)) }
                             return
 
@@ -826,7 +820,7 @@ if attempt == 0 {
                                 return
                             }
 
-                            if (200...299).contains(http.statusCode) {
+                            if (200...299).contains(http.statusCode), http.statusCode != 202 {
                                 self.onBatchDelivered(sessionId: batch.session_id, route: route)
                                 self.publishIngestTotalsIfPresent(data: data, fallbackSessionId: batch.session_id)
 
@@ -857,12 +851,6 @@ if attempt == 0 {
 
 
 
-                            if self.shouldRetry(statusCode: http.statusCode), attempt < self.maxRetries {
-                                self.scheduleRetry(attempt: attempt, reason: "HTTP \(http.statusCode)") {
-                                    self.performUpload(batch: batch, attempt: attempt + 1, completion: completion)
-                                }
-                                return
-                            }
 
                             DispatchQueue.main.async { completion(.failure(httpErr)) }
                         }
@@ -1071,7 +1059,7 @@ if attempt == 0 {
             tracking_mode: trackingMode,
             transport_mode: transportMode,
             trip_duration_sec: tripDurationSec,
-            finish_reason: finishReason,
+            finish_reason: TripEndReason.canonical(finishReason),
             client_metrics: clientMetrics,
             device_context_json: encodeJSONObjectString(deviceContext),
             tail_activity_context_json: encodeJSONObjectString(tailActivityContext),
@@ -1084,14 +1072,14 @@ if attempt == 0 {
             timezone: timeZoneId()
         )
         
+        // Preserve finish before attempting network I/O, including process termination.
+        upsertPendingFinish(pending)
+
         // === IMPORTANT: do not send finish until at least one batch is DELIVERED ===
         let stats = getDeliveryStats(sessionId: sessionId)
         let deliveredBatches = stats.euBatches + stats.ruBatches
         
         if deliveredBatches == 0 {
-
-            upsertPendingFinish(pending)
-
             self.scheduleRecovery(reason: "finish queued (no delivered batches yet)")
 
             let queuedReport = TripReport.queued(
@@ -1108,7 +1096,31 @@ if attempt == 0 {
         }
 
 
-        performFinishTrip(pending: pending, attempt: 0, storePendingOnFailure: true, completion: completion)
+        startFinishAttempt(pending, completion: completion)
+    }
+
+    private func startFinishAttempt(_ pending: PendingTripFinish,
+                                    completion: @escaping (Result<TripReport, Error>) -> Void) {
+        finishQueue.async {
+            guard !self.activeFinishSessions.contains(pending.session_id) else {
+                DispatchQueue.main.async {
+                    completion(.failure(httpStatus(code: 202, body: "finish already in progress")))
+                }
+                return
+            }
+            self.activeFinishSessions.insert(pending.session_id)
+            DispatchQueue.main.async {
+                self.performFinishTrip(pending: pending, attempt: 0, storePendingOnFailure: false) { result in
+                    self.finishQueue.async {
+                        self.activeFinishSessions.remove(pending.session_id)
+                        if case .failure = result {
+                            self.scheduleRecovery(reason: "finish still pending")
+                        }
+                        DispatchQueue.main.async { completion(result) }
+                    }
+                }
+            }
+        }
     }
     
     private func encodeJSONObjectString(_ value: [String: Any]?) -> String? {
@@ -1153,7 +1165,7 @@ if attempt == 0 {
             tracking_mode: trackingMode,
             transport_mode: transportMode,
             trip_duration_sec: tripDurationSec,
-            finish_reason: finishReason,
+            finish_reason: TripEndReason.canonical(finishReason),
             client_metrics: clientMetrics,
             device_context_json: encodeJSONObjectString(deviceContext),
             tail_activity_context_json: encodeJSONObjectString(tailActivityContext),
@@ -1180,66 +1192,37 @@ if attempt == 0 {
     
     func retryPendingFinishes(completion: ((Int, String?) -> Void)? = nil) {
         finishQueue.async {
-            var items = self.loadPendingFinishes()
-
-            guard !items.isEmpty else {
-                DispatchQueue.main.async {
-                    completion?(0, nil)
-                }
+            guard !self.finishRecoveryRunning else {
+                let count = self.loadPendingFinishes().count
+                DispatchQueue.main.async { completion?(count, nil) }
                 return
             }
-
-            items.sort(by: { (lhs: PendingTripFinish, rhs: PendingTripFinish) in
-                if lhs.session_id == rhs.session_id {
-                    return lhs.created_at < rhs.created_at
-                }
-
-                let lStats = self.getDeliveryStats(sessionId: lhs.session_id)
-                let rStats = self.getDeliveryStats(sessionId: rhs.session_id)
-
-                let lDelivered = lStats.euBatches + lStats.ruBatches
-                let rDelivered = rStats.euBatches + rStats.ruBatches
-
-                if (lDelivered > 0) != (rDelivered > 0) {
-                    return lDelivered > 0
-                }
-
-                return lhs.created_at < rhs.created_at
-            })
-
-            let sem = DispatchSemaphore(value: 0)
-            var remaining = items.count
-            var lastErr: String?
-
-            for p in items {
-                let stats = self.getDeliveryStats(sessionId: p.session_id)
-                let deliveredBatches = stats.euBatches + stats.ruBatches
-
-                if deliveredBatches == 0 {
-                    lastErr = "pending finish waiting for first delivered batch (session=\(p.session_id))"
-                    continue
-                }
-
-                self.performFinishTrip(
-                    pending: p,
-                    attempt: 0,
-                    storePendingOnFailure: false
-                ) { result in
-                    switch result {
-                    case .success:
-                        remaining -= 1
-
-                    case .failure(let err):
-                        lastErr = err.localizedDescription
-                    }
-                    sem.signal()
-                }
-
-                sem.wait()
+            self.finishRecoveryRunning = true
+            let items = self.loadPendingFinishes().sorted { $0.created_at < $1.created_at }
+            let ready = items.filter {
+                let stats = self.getDeliveryStats(sessionId: $0.session_id)
+                return stats.euBatches + stats.ruBatches > 0 &&
+                    !self.activeFinishSessions.contains($0.session_id)
             }
-
+            // Never wait on a semaphore on finishQueue: ACK removal and other
+            // trips must be able to progress while a request is outstanding.
             DispatchQueue.main.async {
-                completion?(remaining, lastErr)
+                func next(_ index: Int, _ lastError: String?) {
+                    guard index < ready.count else {
+                        self.finishQueue.async {
+                            self.finishRecoveryRunning = false
+                            let count = self.loadPendingFinishes().count
+                            DispatchQueue.main.async { completion?(count, lastError) }
+                        }
+                        return
+                    }
+                    self.startFinishAttempt(ready[index]) { result in
+                        var error = lastError
+                        if case .failure(let e) = result { error = e.localizedDescription }
+                        next(index + 1, error)
+                    }
+                }
+                next(0, nil)
             }
         }
     }
@@ -1378,22 +1361,6 @@ if attempt == 0 {
 
             // ✅ запускаем авто-восстановление сразу
             self.scheduleRecovery(reason: reason)
-
-            // ✅ планируем retry (не блокируя UI)
-            if attempt < self.finishMaxRetries {
-                self.scheduleRetry(
-                    attempt: attempt,
-                    reason: reason,
-                    cancelIf: { [weak self] in self?.isFinishCompleted(pending.session_id) == true }
-                ) { [weak self] in
-                    self?.performFinishTrip(
-                        pending: pending,
-                        attempt: attempt + 1,
-                        storePendingOnFailure: storePendingOnFailure,
-                        completion: completion
-                    )
-                }
-            }
 
             DispatchQueue.main.async {
                 completion(.failure(httpStatus(code: visibleStatus, body: visibleBody)))
@@ -1545,29 +1512,6 @@ if let json = String(data: bodyData, encoding: .utf8) {
                         switch result {
                         case .failure(let netErr):
                             // network-level retry
-                            if attempt < self.finishMaxRetries {
-                                if self.isFinishCompleted(pending.session_id) {
-                                    DispatchQueue.main.async {
-                                        completion(.failure(httpStatus(code: 409, body: "finish already completed locally")))
-                                    }
-                                    return
-                                }
-
-                                self.scheduleRetry(
-                                    attempt: attempt,
-                                    reason: String(describing: netErr),
-                                    cancelIf: { [weak self] in self?.isFinishCompleted(pending.session_id) == true }
-                                ) {
-                                    self.performFinishTrip(
-                                        pending: pending,
-                                        attempt: attempt + 1,
-                                        storePendingOnFailure: storePendingOnFailure,
-                                        completion: completion
-                                    )
-                                }
-                                return
-                            }
-
                             if storePendingOnFailure { self.upsertPendingFinish(pending) }
                             DispatchQueue.main.async { completion(.failure(netErr)) }
 
@@ -1655,25 +1599,6 @@ if let json = String(data: bodyData, encoding: .utf8) {
                                             completion(.failure(error))
                                         }
                                     }
-                                }
-                                return
-                            }
-
-                            // generic retry for retryable codes
-                            if self.shouldRetry(statusCode: http.statusCode), attempt < self.finishMaxRetries {
-                                if self.isFinishCompleted(pending.session_id) { return }
-
-                                self.scheduleRetry(
-                                    attempt: attempt,
-                                    reason: "HTTP \(http.statusCode)",
-                                    cancelIf: { [weak self] in self?.isFinishCompleted(pending.session_id) == true }
-                                ) {
-                                    self.performFinishTrip(
-                                        pending: pending,
-                                        attempt: attempt + 1,
-                                        storePendingOnFailure: storePendingOnFailure,
-                                        completion: completion
-                                    )
                                 }
                                 return
                             }
@@ -1825,8 +1750,7 @@ if let json = String(data: bodyData, encoding: .utf8) {
     }
 
     private func upsertPendingFinish(_ pending: PendingTripFinish) {
-        finishQueue.async { [weak self] in
-            guard let self else { return }
+        finishQueue.sync {
             var items = self.loadPendingFinishes()
             items.removeAll { $0.session_id == pending.session_id }
             items.insert(pending, at: 0)

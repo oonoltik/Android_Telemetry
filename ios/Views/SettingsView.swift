@@ -11,6 +11,7 @@ struct SettingsView: View {
     @EnvironmentObject var sensorManager: SensorManager
     @EnvironmentObject var languageManager: LanguageManager
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var usageAnalytics = UsageAnalytics.shared
 
     @State private var driverDraft: String = ""
     @State private var showingDriverSetup: Bool = false
@@ -94,6 +95,19 @@ struct SettingsView: View {
                 // Public Alpha additive fields
                 
                 Section(t(.privacy)) {
+                    Toggle(t(.usageAnalyticsConsent), isOn: Binding(
+                        get: { usageAnalytics.isEnabled },
+                        set: { usageAnalytics.setEnabled($0) }
+                    ))
+                    Text(t(.usageAnalyticsDescription))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    if usageAnalytics.storageError {
+                        Text(t(.usageAnalyticsStorageError))
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+
                     Text(t(.privacyDescription))
                         .font(.footnote)
                         .foregroundColor(.secondary)

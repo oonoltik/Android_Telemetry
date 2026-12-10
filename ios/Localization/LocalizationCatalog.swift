@@ -62,6 +62,9 @@ enum LocalizationCatalog {
 
         .privacy: "Privacy",
         .privacyDescription: "In this edition, technical identifiers are hidden from the public UI. You can remove locally stored app data from this device.",
+        .usageAnalyticsConsent: "Share usage analytics",
+        .usageAnalyticsDescription: "Optional app usage and technical diagnostics sent to DriveTelemetry. No coordinates, photos, audio or face measurements are included. You can turn this off at any time.",
+        .usageAnalyticsStorageError: "Analytics queue needs attention. Driving telemetry is unaffected.",
         .deleteLocalData: "Delete Local Data",
         .delete: "Delete",
         .deleteLocalDataTitle: "Delete local data?",
@@ -779,6 +782,9 @@ enum LocalizationCatalog {
        
         .privacy: "Конфиденциальность",
         .privacyDescription: "В данной версии приложения технические идентификаторы скрыты из публичного интерфейса. Вы можете удалить локально сохранённые данные приложения на этом устройстве.",
+        .usageAnalyticsConsent: "Отправлять аналитику использования",
+        .usageAnalyticsDescription: "Необязательная статистика использования и техническая диагностика передаются DriveTelemetry. Координаты, фотографии, звук и параметры лица не передаются. Можно отключить в любой момент.",
+        .usageAnalyticsStorageError: "Требуется проверка очереди аналитики. Телеметрия поездок работает независимо.",
         .deleteLocalData: "Удалить локальные данные",
         .delete: "Удалить",
         .deleteLocalDataTitle: "Удалить локальные данные?",

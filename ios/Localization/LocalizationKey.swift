@@ -39,6 +39,9 @@ enum LocalizationKey: String {
     
     case privacy
     case privacyDescription
+    case usageAnalyticsConsent
+    case usageAnalyticsDescription
+    case usageAnalyticsStorageError
     case deleteLocalData
     
     case delete    

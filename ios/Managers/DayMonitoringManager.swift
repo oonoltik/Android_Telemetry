@@ -41,8 +41,6 @@ final class DayMonitoringManager: ObservableObject {
     /// Сколько времени "не automotive" должен держаться, чтобы завершить поездку
     private let stopConfirmSec: TimeInterval = 80
 
-    private var automotiveSince: Date?
-    private var nonAutomotiveSince: Date?
 
     init(sensorManager: SensorManager) {
         self.sensorManager = sensorManager
@@ -50,172 +48,176 @@ final class DayMonitoringManager: ObservableObject {
     }
 
     // MARK: - Public API
+    private static let requestedKey = "day_monitoring_user_requested_v1"
+    private var finishing = false
+    private var activityGeneration = UUID()
+    private var activityTimer: Timer?
+    private var lastAutomotive: Bool?
+    private var automotiveUptime: TimeInterval?
+    private var nonAutomotiveUptime: TimeInterval?
 
     func setEnabled(_ enabled: Bool) {
-        if enabled {
-            enable()
-        } else {
-            disable()
-        }
-        autoTripSessionId = nil
-        if enabled {
-            state = .idle
-        }
+        guard enabled != isEnabled else { return }
+        UsageAnalytics.shared.record("auto_monitoring_requested", result: enabled ? "enabled" : "disabled")
+        UserDefaults.standard.set(enabled, forKey: Self.requestedKey)
+        if enabled { enable() } else { disable() }
+    }
 
-
+    /// Restore only a previously explicit user opt-in, not on a fresh install.
+    func restoreIfRequested() {
+        guard UserDefaults.standard.bool(forKey: Self.requestedKey) else { return }
+        enable()
     }
 
     func enable() {
         guard !isEnabled else { return }
-        isEnabled = true
-        state = .idle
-        lastTripFinishStatus = ""
-
-        startMotionActivity()
-        sensorManager.setDayMonitoringKeepAliveEnabled(true)
-
-    }
-
-    func disable() {
-        guard isEnabled else { return }
-
-        // 1) Если day monitoring владеет активной поездкой — завершаем её как при Stop
-        if autoTripSessionId != nil && sensorManager.isCollectingNow {
-            stopTripAuto()
-        }
-        
-        sensorManager.setDayMonitoringKeepAliveEnabled(false)
-
-
-        // 2) Останавливаем мониторинг активности
-        stopMotionActivity()
-
-        // 3) Сбрасываем состояние monitoring
-        isEnabled = false
-        state = .disabled
-        lastActivityText = "—"
-        automotiveSince = nil
-        nonAutomotiveSince = nil
-    }
-
-
-    // MARK: - Motion Activity
-
-    private func startMotionActivity() {
         guard CMMotionActivityManager.isActivityAvailable() else {
             lastActivityText = LocalizationCatalog.text(.activityUnavailable)
             return
         }
+        isEnabled = true
+        state = .idle
+        lastTripFinishStatus = ""
+        resetActivityCandidate()
+        startMotionActivity()
+        sensorManager.setDayMonitoringKeepAliveEnabled(true)
+    }
 
+    func disable() {
+        UserDefaults.standard.set(false, forKey: Self.requestedKey)
+        guard isEnabled else { return }
+        // Invalidate queued activity callbacks before stopping the owned trip.
+        isEnabled = false
+        stopMotionActivity()
+        if autoTripSessionId != nil {
+            stopTripAuto(reason: "monitoring_disabled")
+        }
+        sensorManager.setDayMonitoringKeepAliveEnabled(false)
+        state = .disabled
+        lastActivityText = "—"
+        resetActivityCandidate()
+    }
+
+    private func resetActivityCandidate() {
+        lastAutomotive = nil
+        automotiveUptime = nil
+        nonAutomotiveUptime = nil
+    }
+
+    private func startMotionActivity() {
+        let generation = UUID()
+        activityGeneration = generation
         motionActivity.startActivityUpdates(to: activityQueue) { [weak self] activity in
             guard let self, let activity else { return }
             Task { @MainActor in
+                guard self.isEnabled, self.activityGeneration == generation else { return }
                 self.handle(activity: activity)
+            }
+        }
+        // Core Motion reports changes, not guaranteed periodic samples. Recheck
+        // a stable state while the OS permits execution, preserving 10/80 s thresholds.
+        activityTimer?.invalidate()
+        activityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isEnabled, self.activityGeneration == generation else { return }
+                self.evaluateActivity()
             }
         }
     }
 
     private func stopMotionActivity() {
+        activityGeneration = UUID()
+        activityTimer?.invalidate()
+        activityTimer = nil
         motionActivity.stopActivityUpdates()
     }
 
     private func handle(activity: CMMotionActivity) {
-        let now = Date()
-
-        // Текст для UI
         lastActivityText = formatActivity(activity)
+        let automotive = activity.automotive && activity.confidence != .low
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastAutomotive != automotive {
+            lastAutomotive = automotive
+            automotiveUptime = automotive ? now : nil
+            nonAutomotiveUptime = automotive ? nil : now
+        }
+        evaluateActivity()
+    }
 
-        let isAutomotive = activity.automotive && activity.confidence != .low
+    private func evaluateActivity() {
+        guard isEnabled, !finishing else { return }
+        if let owned = autoTripSessionId,
+           !sensorManager.isCollectingNow || sensorManager.currentSessionId != owned {
+            autoTripSessionId = nil
+            state = .idle
+        }
 
-        if isAutomotive {
-            nonAutomotiveSince = nil
-            if automotiveSince == nil { automotiveSince = now }
+        guard CMMotionActivityManager.authorizationStatus() == .authorized,
+              sensorManager.isLocationAlwaysAuthorized,
+              sensorManager.isDriverAuthorizedOnThisDevice,
+              !sensorManager.isTripTransitioning else { return }
 
-            // Start trip if stable automotive
-            if state == .idle,
-               now.timeIntervalSince(automotiveSince ?? now) >= startConfirmSec {
-                startTripAuto()
-            }
-
-        } else {
-            automotiveSince = nil
-            if nonAutomotiveSince == nil { nonAutomotiveSince = now }
-
-            // Stop trip if stable non-automotive
-            if state == .inTrip,
-               now.timeIntervalSince(nonAutomotiveSince ?? now) >= stopConfirmSec {
-                stopTripAuto()
-            }
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastAutomotive == true, state == .idle,
+           let since = automotiveUptime, now - since >= startConfirmSec {
+            startTripAuto()
+        } else if lastAutomotive == false, state == .inTrip,
+                  let since = nonAutomotiveUptime, now - since >= stopConfirmSec {
+            stopTripAuto(reason: "auto_stop")
         }
     }
 
     private func startTripAuto() {
-        // Если уже идёт ручная поездка — day monitoring только наблюдает
-        if sensorManager.isCollectingNow {
-            lastActivityText = "Manual trip active"
-            return
-        }
-
-        // Стартуем авто-поездку
-        // Стартуем авто-поездку (V2 contract)
+        guard isEnabled, !finishing, !sensorManager.isTripTransitioning else { return }
+        guard !sensorManager.isCollectingNow else { return }
         sensorManager.setTripContext(trackingMode: "day_monitoring", transportMode: "car")
         sensorManager.startCollecting()
-
-
-
-
+        guard sensorManager.isCollectingNow else { return }
         autoTripSessionId = sensorManager.currentSessionId
         state = .inTrip
-        lastActivityText = "Auto trip started"
     }
 
-    private func stopTripAuto() {
-        // Если day monitoring не владел поездкой — не вмешиваемся
-        guard let ownedSessionId = autoTripSessionId else {
-            state = .idle
-            return
-        }
-
-        // Если текущая сессия не та, что стартовал day monitoring — выходим
-        guard sensorManager.currentSessionId == ownedSessionId else {
+    private func stopTripAuto(reason: String) {
+        guard !finishing, let ownedSessionId = autoTripSessionId else { return }
+        guard sensorManager.currentSessionId == ownedSessionId,
+              sensorManager.isCollectingNow, !sensorManager.isTripTransitioning else {
             autoTripSessionId = nil
-            state = .idle
+            state = isEnabled ? .idle : .disabled
             return
         }
+        finishing = true
+        autoTripSessionId = nil
+        let owner = sensorManager.currentTripOwnerDriverId
+        let device = sensorManager.deviceIdForDisplay
+        let duration = Double(sensorManager.currentTripElapsedSec)
+        let endedAt = ISO8601DateFormatter().string(from: Date())
+        let metrics = sensorManager.makeClientTripMetricsForFinish(durationSec: duration)
+        let context = sensorManager.makeDeviceContextPayload()
+        let tail = sensorManager.makeTailActivityContext(windowSec: 120.0)
 
-        sensorManager.stopAndDrainUploads { [weak self] _ in
+        sensorManager.stopAndDrainUploads(reason: reason) { [weak self] _ in
             guard let self else { return }
-
-            // 1) Снимок длительности — ровно то, что показывалось в UI
-            let durationSnapshot = Double(self.sensorManager.currentTripElapsedSec)
-
-            // 2) Момент автозавершения
-            let endedAtISO = ISO8601DateFormatter().string(from: Date())
-
             NetworkManager.shared.finishTrip(
-                sessionId: ownedSessionId,
-                driverId: self.sensorManager.driverId,
-                deviceId: self.sensorManager.deviceIdForDisplay,
-                trackingMode: "day_monitoring",
-                transportMode: "car",                
-
-                clientEndedAt: endedAtISO,
-                tripDurationSec: durationSnapshot,
-                finishReason: "day_monitoring_auto_finish"
+                sessionId: ownedSessionId, driverId: owner, deviceId: device,
+                trackingMode: "day_monitoring", transportMode: "car",
+                clientEndedAt: endedAt, tripDurationSec: duration, finishReason: reason,
+                clientMetrics: metrics, deviceContext: context, tailActivityContext: tail
             ) { _ in
-                // результат можно игнорировать
+                Task { @MainActor in
+                    if self.sensorManager.currentSessionId == ownedSessionId && !self.sensorManager.isCollectingNow {
+                        self.sensorManager.finalizeTripOwnerAfterFinish()
+                        self.sensorManager.applyPendingDriverIdIfNeeded()
+                    }
+                }
+            }
+            self.finishing = false
+            self.state = self.isEnabled ? .idle : .disabled
+            // A new activity episode is required before starting the next trip.
+            if self.lastAutomotive == true {
+                self.automotiveUptime = ProcessInfo.processInfo.systemUptime
             }
         }
-
-
-
-
-        autoTripSessionId = nil
-        state = .idle
-        lastActivityText = "Auto trip finished"
     }
-
-    
 
     private func formatActivity(_ a: CMMotionActivity) -> String {
         var tags: [String] = []
