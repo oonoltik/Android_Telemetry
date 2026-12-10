@@ -689,10 +689,14 @@ struct ContentView: View {
 
                         Button {
                             sensorManager.markScreenInteractionInApp()
+                            UsageAnalytics.shared.record("video_mode_requested",
+                                tripSessionID: sensorManager.isCollectingNow ? sensorManager.currentSessionId : nil,
+                                camera: dashcamManager.analyticsCamera, result: "start")
                             Task {
                                 do {
                                     try await dashcamManager.requestPermissionsIfNeeded()
                                     try await dashcamManager.startVideoMode(trigger: .userButton)
+                                    dashcamManager.showPreview()
                                     isPreviewContainerVisible = true
                                 } catch {
                                     print("[DashcamUI] start error: \(error)")
@@ -727,7 +731,13 @@ struct ContentView: View {
                                     }
                                 }
                                 
-                                CameraPreviewContainerView(sessionProvider: dashcamManager)
+                                CameraPreviewContainerView(sessionProvider: dashcamManager,
+                                    visible: isPreviewContainerVisible && dashcamManager.state == .recording,
+                                    onSurfaceVisibility: { [videoID = dashcamManager.activeVideoSessionId] visible in
+                                        Task { @MainActor in
+                                            dashcamManager.previewSurfaceChanged(visible: visible, videoID: videoID)
+                                        }
+                                    })
                                     .frame(maxWidth: .infinity)
                                     .frame(height: isPreviewContainerVisible && dashcamManager.state == .recording ? 220 : 0)
                                     .background(Color.black)
@@ -808,6 +818,10 @@ struct ContentView: View {
                                         .buttonStyle(.bordered)
 
                                         Button(role: .destructive) {
+                                            UsageAnalytics.shared.record("video_mode_requested",
+                                                videoSessionID: dashcamManager.activeVideoSessionId,
+                                                tripSessionID: sensorManager.isCollectingNow ? sensorManager.currentSessionId : nil,
+                                                camera: dashcamManager.analyticsCamera, result: "stop")
                                             dashcamManager.hidePreview()
                                             isPreviewContainerVisible = false
                                             

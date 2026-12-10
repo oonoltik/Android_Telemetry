@@ -93,6 +93,19 @@ final class DashcamManager: NSObject, ObservableObject {
     private var timer: Timer?
     private var segmentCheckTimer: Timer?
 
+    private struct SegmentUsageRef {
+        let video: String
+        let trip: String?
+        let camera: String
+        let index: Int64
+        let consent: UUID
+    }
+    private var segmentUsageRefs: [URL: SegmentUsageRef] = [:]
+    private var analyticsSegmentIndex: Int64 = 0
+    private var analyticsStartedVideo: String?
+    private var analyticsStartedUptime: TimeInterval?
+    private var analyticsStartedConsent: UUID?
+    private var previewUsageVideo: String?
     private var currentSegmentId: String?
     private var currentSegmentURL: URL?
 
@@ -399,6 +412,8 @@ final class DashcamManager: NSObject, ObservableObject {
     }
 
     private func forceResetAfterInterruptedStop() {
+        videoUsage("video_error", kind: "interrupted_reset", result: "error")
+        finishVideoUsage(reason: "capture_interrupted")
         stopStopProgressUI()
         timer?.invalidate()
         segmentCheckTimer?.invalidate()
@@ -499,6 +514,9 @@ final class DashcamManager: NSObject, ObservableObject {
     }
 
     @objc private func handleCaptureSessionInterrupted(_ notification: Notification) {
+        if !sessionInterrupted && (state == .recording || state == .preparing) {
+            videoUsage("video_interrupted", kind: "capture_interruption")
+        }
         sessionInterrupted = true
 
         let reasonValue = notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber
@@ -554,6 +572,9 @@ final class DashcamManager: NSObject, ObservableObject {
         let nsError = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
         let text = nsError?.localizedDescription ?? LocalizationCatalog.text(.dashcamUnknownCameraError)
 
+        if state == .recording || state == .preparing {
+            videoUsage("video_error", kind: "camera_runtime", result: "error")
+        }
         print("[DashcamCapture] runtime error: \(text)")
         Self.__dbg("[DashcamCapture] runtime error: \(text)")
 
@@ -623,8 +644,56 @@ final class DashcamManager: NSObject, ObservableObject {
         }
     }
 
+    var analyticsCamera: String { cameraMode == .front ? "driver" : "road" }
+
+    private func videoUsage(_ type: String, kind: String? = nil, result: String? = nil,
+                            duration: Int64? = nil) {
+        UsageAnalytics.shared.record(type, videoSessionID: activeVideoSessionId,
+            tripSessionID: sensorManager.isCollectingNow ? sensorManager.currentSessionId : nil,
+            camera: analyticsCamera, kind: kind, result: result, durationMS: duration)
+    }
+
+    private func emitSegmentUsage(_ type: String, ref: SegmentUsageRef,
+                                  result: String? = nil, duration: Int64? = nil, bytes: Int64? = nil) {
+        guard ref.consent == UsageAnalytics.shared.consentEpoch else { return }
+        UsageAnalytics.shared.record(type, videoSessionID: ref.video, tripSessionID: ref.trip,
+            camera: ref.camera, result: result, durationMS: duration, count: ref.index, bytes: bytes)
+    }
+
+    private func finishVideoUsage(reason: String) {
+        if let started = analyticsStartedUptime, analyticsStartedVideo == activeVideoSessionId {
+            let duration = analyticsStartedConsent == UsageAnalytics.shared.consentEpoch
+                ? Int64(min(604800, max(0, ProcessInfo.processInfo.systemUptime - started)) * 1000) : nil
+            videoUsage("video_stopped", kind: reason, duration: duration)
+        }
+        analyticsStartedVideo = nil
+        analyticsStartedUptime = nil
+        analyticsStartedConsent = nil
+        driverMonitoring.usage.end()
+        previewSurfaceChanged(visible: false, videoID: previewUsageVideo)
+    }
+
+    func previewSurfaceChanged(visible: Bool, videoID: String?) {
+        guard let videoID else { return }
+        if visible {
+            guard videoID == activeVideoSessionId, state == .recording, previewUsageVideo != videoID else { return }
+            previewUsageVideo = videoID
+            videoUsage("video_preview_opened")
+        } else if previewUsageVideo == videoID {
+            previewUsageVideo = nil
+            UsageAnalytics.shared.record("video_preview_closed", videoSessionID: videoID,
+                tripSessionID: sensorManager.isCollectingNow ? sensorManager.currentSessionId : nil,
+                camera: analyticsCamera)
+        }
+    }
+
     func startVideoMode(trigger: DashcamStartTrigger) async throws {
         guard state == .idle else { return }
+        analyticsSegmentIndex = 0
+        analyticsStartedVideo = nil
+        analyticsStartedUptime = nil
+        analyticsStartedConsent = nil
+        videoUsage("video_start_requested", kind: trigger == .userButton ? "user_button" : "resume_after_interruption")
 
         print("[DASHCAM][START] startVideoMode begin trigger=\(trigger.rawValue)")
         Self.__dbg("[DASHCAM][START] startVideoMode begin trigger=\(trigger.rawValue)")
@@ -732,6 +801,8 @@ final class DashcamManager: NSObject, ObservableObject {
                 }
                         }
         } catch {
+            videoUsage("video_start_failed", kind: "startup", result: "error")
+            driverMonitoring.usage.end()
             print("[DASHCAM][START] FAILED error=\(error)")
             Self.__dbg("[DASHCAM][START] FAILED error=\(error)")
             lastError = (error as? DashcamError) ?? .unknown(String(format: LocalizationCatalog.text(.dashcamBeginRecordingFailedFormat), error.localizedDescription))
@@ -814,6 +885,7 @@ final class DashcamManager: NSObject, ObservableObject {
 
     func stopVideoMode(trigger: DashcamStopTrigger) async {
         guard state == .recording || state == .preparing else { return }
+        videoUsage("video_stop_requested", kind: trigger.rawValue)
 
         Self.__dbg("[DASHCAM][STOP] stopVideoMode begin trigger=\(trigger.rawValue) state=\(state)")
         state = .stopping
@@ -1052,6 +1124,11 @@ final class DashcamManager: NSObject, ObservableObject {
         print("[SEG_ROTATE] segment assigned at=\(Date()) currentSegmentURL=\(currentSegmentURL?.path ?? "nil") currentSegmentStartedAt=\(currentSegmentStartedAt?.formatted(.iso8601) ?? "nil")")
         Self.__dbg("[SEG_ROTATE] segment assigned at=\(Date()) currentSegmentURL=\(currentSegmentURL?.path ?? "nil") currentSegmentStartedAt=\(currentSegmentStartedAt?.formatted(.iso8601) ?? "nil")")
 
+        analyticsSegmentIndex += 1
+        segmentUsageRefs[url] = SegmentUsageRef(video: activeVideoSessionId,
+            trip: sensorManager.isCollectingNow ? sensorManager.currentSessionId : nil,
+            camera: analyticsCamera, index: analyticsSegmentIndex,
+            consent: UsageAnalytics.shared.consentEpoch)
         movieOutput.startRecording(to: url, recordingDelegate: self)
         print("[DASHCAM][SEGMENT] movieOutput.startRecording CALLED url=\(url.path)")
         Self.__dbg("[DASHCAM][SEGMENT] movieOutput.startRecording CALLED url=\(url.path)")
@@ -1107,6 +1184,8 @@ final class DashcamManager: NSObject, ObservableObject {
 
             let total = max(0, Int(Date().timeIntervalSince(started)))
             self.timerText = String(format: "%02d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+            self.driverMonitoring.usage.updateTrip(self.sensorManager.isCollectingNow ? self.sensorManager.currentSessionId : nil)
+            self.driverMonitoring.usage.flushIfDue()
         }
 
         segmentCheckTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -1214,6 +1293,7 @@ final class DashcamManager: NSObject, ObservableObject {
         defer { isFinalizingStop = false }
 
         let stopDate = Date()
+        finishVideoUsage(reason: trigger == .userButton ? "user_stop" : trigger.rawValue)
         Self.__dbg("[DASHCAM][STOP] finalizeStoppedSession begin trigger=\(trigger.rawValue) activeVideoSessionId=\(activeVideoSessionId ?? "nil")")
 
         finishStopProgressUI()
@@ -1361,6 +1441,7 @@ final class DashcamManager: NSObject, ObservableObject {
     
     
     func showPreview() {
+        videoUsage("video_preview_requested", result: "open")
         guard state == .recording else { return }
         guard previewState != .visible else { return }
 
@@ -1379,7 +1460,10 @@ final class DashcamManager: NSObject, ObservableObject {
     
     func setCameraMode(_ mode: DashcamCameraMode) {
         guard state == .idle else { return }
+        let changed = cameraMode != mode
         cameraMode = mode
+        videoUsage("camera_selected")
+        if changed { videoUsage("camera_switched") }
     }
     
     
@@ -1412,11 +1496,40 @@ private extension DashcamStopTrigger {
 extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
     nonisolated func fileOutput(
         _ output: AVCaptureFileOutput,
+        didStartRecordingTo fileURL: URL,
+        from connections: [AVCaptureConnection]
+    ) {
+        let started = ProcessInfo.processInfo.systemUptime
+        Task { @MainActor in
+            guard let ref = segmentUsageRefs[fileURL], currentSegmentURL == fileURL,
+                  activeVideoSessionId == ref.video else { return }
+            if analyticsStartedVideo != ref.video {
+                analyticsStartedVideo = ref.video
+                analyticsStartedUptime = started
+                analyticsStartedConsent = UsageAnalytics.shared.consentEpoch
+                videoUsage("video_started", kind: "recording")
+                driverMonitoring.usage.begin(video: ref.video, trip: ref.trip, full: ref.camera == "driver")
+            }
+            emitSegmentUsage("video_segment_started", ref: ref)
+        }
+    }
+
+    nonisolated func fileOutput(
+        _ output: AVCaptureFileOutput,
         didFinishRecordingTo outputFileURL: URL,
         from connections: [AVCaptureConnection],
         error: Error?
     ) {
         Task { @MainActor in
+            let usageRef = segmentUsageRefs.removeValue(forKey: outputFileURL)
+            // A late completion from another recording must not clear the new segment.
+            if let currentSegmentURL, currentSegmentURL != outputFileURL {
+                if let ref = usageRef {
+                    emitSegmentUsage("video_error", ref: ref, result: "stale_callback")
+                }
+                Self.__dbg("[DASHCAM] stale completion retained on disk; active segment untouched")
+                return
+            }
             let expectedSegmentURL = currentSegmentURL
             let segmentStartedAt = currentSegmentStartedAt ?? Date()
             let segmentEndedAt = Date()
@@ -1433,6 +1546,7 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
             var segmentURL = outputFileURL
 
             if let error {
+                if let ref = usageRef { emitSegmentUsage("video_error", ref: ref, result: "capture_error") }
                 let fm = FileManager.default
                 let actualURL: URL? = {
                     if fm.fileExists(atPath: outputFileURL.path) {
@@ -1459,6 +1573,7 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
                 if let actualURL, actualSize > 0 {
                     segmentURL = actualURL
                 } else {
+                    if let ref = usageRef { emitSegmentUsage("video_segment_finalized", ref: ref, result: "error") }
                     lastSegmentStartAt = nil
 
                     if let actualURL {
@@ -1528,7 +1643,9 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
             }
 
             let sessionIdForSegment: String
-            if let activeVideoSessionId {
+            if let ref = usageRef {
+                sessionIdForSegment = ref.video
+            } else if let activeVideoSessionId {
                 sessionIdForSegment = activeVideoSessionId
             } else if let fallback = lastStoppedVideoSessionId {
                 sessionIdForSegment = fallback
@@ -1542,6 +1659,7 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
 
            
             guard FileManager.default.fileExists(atPath: segmentURL.path) else {
+                if let ref = usageRef { emitSegmentUsage("video_segment_finalized", ref: ref, result: "error") }
                 print("[Dashcam] recorded file missing after successful finish")
                 Self.__dbg("[Dashcam] recorded file missing after successful finish")
                 return
@@ -1592,6 +1710,7 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
                 Self.__dbg("[SEG_ROTATE] addCompletedSegment DONE at=\(Date()) sessionId=\(sessionIdForSegment) fileURL=\(segmentURL.path)")
                 
             } catch {
+                if let ref = usageRef { emitSegmentUsage("video_segment_finalized", ref: ref, result: "error") }
                 print("❌ archiveStore.addCompletedSegment failed: \(error)")
                 Self.__dbg("❌ archiveStore.addCompletedSegment failed: \(error)")
                 lastError = .unknown(String(format: LocalizationCatalog.text(.dashcamSegmentSaveFailedFormat), error.localizedDescription))
@@ -1600,6 +1719,20 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
                 return
             }
 
+            if let ref = usageRef {
+                let file = segmentURL
+                let result = error == nil && size > 0 ? "ok" : "error"
+                // Measure media duration from the completed asset, not the stop-request clock.
+                Task { @MainActor in
+                    let seconds = (try? await AVURLAsset(url: file).load(.duration)).map { CMTimeGetSeconds($0) }
+                    let duration = seconds.flatMap { value -> Int64? in
+                        guard value.isFinite, value >= 0, value <= 604800 else { return nil }
+                        return Int64(value * 1000)
+                    }
+                    self.emitSegmentUsage("video_segment_finalized", ref: ref, result: result,
+                                          duration: duration, bytes: max(0, size))
+                }
+            }
             await quotaManager.notifySegmentCommitted(sizeBytes: size)
             await crashCoordinator.processTimerReadyCrashClips()
 

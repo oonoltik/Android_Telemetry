@@ -38,7 +38,13 @@ struct UsageEvent: Codable, Equatable {
         app_version = version
         app_build = build
         platform = "ios"
-        video_session_id = videoSessionID
+        // Archive IDs use vid_UUID; analytics wire contract allows 36 bytes.
+        if let videoSessionID, videoSessionID.hasPrefix("vid_"),
+           let uuid = UUID(uuidString: String(videoSessionID.dropFirst(4))) {
+            video_session_id = uuid.uuidString.lowercased()
+        } else {
+            video_session_id = videoSessionID
+        }
         trip_session_id = tripSessionID
         self.camera = camera
         self.kind = kind
@@ -663,5 +669,148 @@ final class OperationalUsage {
             UsageAnalytics.shared.record(e.type, tripSessionID: sessionID, kind: e.kind,
                 result: e.result, durationMS: e.durationMS, count: e.count)
         }
+    }
+}
+struct DmsWindow {
+    private(set) var startedAt: TimeInterval
+    private(set) var frames: Int64 = 0
+    private(set) var covered: TimeInterval = 0
+    private(set) var faceCovered: TimeInterval = 0
+    private var lastFrame: TimeInterval?
+    private var lastFace = false
+    private var episodes = Set<String>()
+
+    init(startedAt: TimeInterval) { self.startedAt = startedAt }
+
+    mutating func observe(at now: TimeInterval, face: Bool, active: Set<String>) -> Set<String> {
+        guard now >= startedAt else { return [] }
+        if let lastFrame, now < lastFrame { return [] }
+        if let lastFrame {
+            let delta = now - lastFrame
+            if delta <= 1 {
+                covered += delta
+                if lastFace { faceCovered += delta }
+            }
+        }
+        lastFrame = now
+        lastFace = face
+        frames += 1
+        let actual = face ? active : ["face_missing"]
+        let rising = actual.subtracting(episodes)
+        episodes = actual
+        return rising
+    }
+
+    mutating func rollover(at now: TimeInterval) -> (Int64, Int64, Int64, Int64) {
+        let duration = max(0, min(604800, now - startedAt))
+        let result = (Int64(duration * 1000), Int64(min(duration, covered) * 1000),
+                      Int64(min(duration, faceCovered) * 1000), frames)
+        startedAt = now
+        frames = 0
+        covered = 0
+        faceCovered = 0
+        lastFrame = nil
+        lastFace = false
+        // Preserve rising-edge state across windows.
+        return result
+    }
+}
+
+@MainActor
+final class DmsUsageTracker {
+    struct AlertRef {
+        let video: String
+        let trip: String?
+        let kind: String
+        let consent: UUID
+    }
+    private var video: String?
+    private var trip: String?
+    private var full = false
+    private var window: DmsWindow?
+    private var epoch: UUID?
+    private let analytics = UsageAnalytics.shared
+
+    func begin(video: String, trip: String?, full: Bool) {
+        end()
+        self.video = video
+        self.trip = trip
+        self.full = full
+        epoch = nil
+        _ = prepare(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func prepare(at now: TimeInterval) -> Bool {
+        guard video != nil else { return false }
+        if epoch != analytics.consentEpoch {
+            epoch = analytics.consentEpoch
+            window = nil
+        }
+        guard analytics.isEnabled else { window = nil; return false }
+        if window == nil {
+            window = DmsWindow(startedAt: now)
+            emit("dms_mode", kind: full ? "full" : "off")
+        }
+        return true
+    }
+
+    func updateTrip(_ next: String?) {
+        guard video != nil, trip != next else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if prepare(at: now) { flush(at: now) }
+        trip = next
+        window = analytics.isEnabled ? DmsWindow(startedAt: now) : nil
+    }
+
+    func frame(at captured: TimeInterval, face: Bool, active: Set<String> = []) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard full, prepare(at: now), let start = window?.startedAt, captured >= start else { return }
+        if captured - start >= 30 { flush(at: captured) }
+        let rising = window?.observe(at: captured, face: face, active: active) ?? []
+        for kind in rising.sorted() {
+            emit("dms_detector_triggered", kind: kind, count: 1)
+        }
+    }
+
+    func flushIfDue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard prepare(at: now), let start = window?.startedAt, now - start >= 30 else { return }
+        flush(at: now)
+    }
+
+    private func flush(at now: TimeInterval) {
+        guard let (duration, analysis, face, frames) = window?.rollover(at: now), duration > 0 else { return }
+        emit("dms_window", kind: full ? "full" : "off", duration: duration)
+        emit("dms_analysis_coverage", duration: analysis, count: frames)
+        emit("dms_face_coverage", duration: face)
+    }
+
+    func end() {
+        if video != nil, epoch == analytics.consentEpoch, analytics.isEnabled {
+            flush(at: ProcessInfo.processInfo.systemUptime)
+            emit("dms_ended")
+        }
+        video = nil
+        trip = nil
+        window = nil
+        full = false
+        epoch = nil
+    }
+
+    func alertRef(kind: String) -> AlertRef? {
+        guard full, prepare(at: ProcessInfo.processInfo.systemUptime), let video else { return nil }
+        return AlertRef(video: video, trip: trip, kind: kind, consent: analytics.consentEpoch)
+    }
+
+    func alert(_ ref: AlertRef?, result: String) {
+        guard let ref, analytics.isEnabled, ref.consent == analytics.consentEpoch else { return }
+        analytics.record("dms_alert", videoSessionID: ref.video, tripSessionID: ref.trip,
+                         camera: "driver", kind: ref.kind, result: result)
+    }
+
+    private func emit(_ type: String, kind: String? = nil, duration: Int64? = nil, count: Int64? = nil) {
+        guard let video else { return }
+        analytics.record(type, videoSessionID: video, tripSessionID: trip,
+                         camera: "driver", kind: kind, durationMS: duration, count: count)
     }
 }
