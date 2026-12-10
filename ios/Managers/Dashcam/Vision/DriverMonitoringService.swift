@@ -437,6 +437,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
             direction = .none
         }
 
+#if DEBUG
         print(
             "[HEAD_POSE]",
             "yaw:", smoothedYaw,
@@ -451,6 +452,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
             "drowsyFrames:", drowsyFrames,
             "state:", driverFatigueState.rawValue
         )
+#endif
 
         return (isDistracted, isDrowsy, lookingLeft, lookingRight, direction)
     }
@@ -501,7 +503,9 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
                 self.usage.frame(at: frameAt, face: true)
             }
 
+#if DEBUG
             print("[FATIGUE][CALIBRATING] eye:", rawScore, "smooth:", smoothedScore)
+#endif
             return
         }
 
@@ -702,6 +706,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
             lastPrintedState = stableState
         }
 
+#if DEBUG
         print(
             "[FATIGUE]",
             "eye:", rawScore,
@@ -716,6 +721,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
             "openRecoveryFrames:", consecutiveOpenFramesAfterMicrosleep,
             "recovering:", recoveringFromMicrosleep
         )
+#endif
     }
     
 //    private func speakCriticalFatigueWarningIfNeeded(previousState: DriverFatigueState, newState: DriverFatigueState) {
@@ -977,12 +983,14 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
             lastPrintedState = stableState
         }
 
+#if DEBUG
         print(
             "[FATIGUE][NO_FACE]",
             "faceMissingFrames:", faceMissingFrames,
             "perclos:", ratio,
             "state:", stableState.rawValue
         )
+#endif
     }
     
     private func mouthOpenRatio(points: [CGPoint]) -> CGFloat {

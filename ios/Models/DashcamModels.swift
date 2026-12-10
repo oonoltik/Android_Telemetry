@@ -50,6 +50,11 @@ enum DashcamStopTrigger: String, Codable {
     case diskLimit
     case captureInterrupted
     case appBackground = "app_background"
+
+    /// Technical camera termination is not a request to stop driving telemetry.
+    func finishesTrip(ownership: DashcamTripOwnership) -> Bool {
+        self == .userButton && ownership == .videoImplicit
+    }
 }
 
 enum TripFinishReason: String, Codable {

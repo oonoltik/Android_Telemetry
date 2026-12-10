@@ -25,18 +25,16 @@ final class DashcamTripCoordinator: ObservableObject {
         return .videoImplicit
     }
 
-    func handleVideoStop(reason: String = "video_stop") async {
-        switch tripOwnership {
-        case .videoImplicit:
-            await sensorManager.finishImplicitTrip(reason: reason)
-            tripOwnership = .none
-
-        case .manual:
-            tripOwnership = sensorManager.isCollectingNow ? .manual : .none
-
-        case .none:
-            break
+    func handleVideoStop(trigger: DashcamStopTrigger) async {
+        if trigger.finishesTrip(ownership: tripOwnership) {
+            await sensorManager.finishImplicitTrip(reason: TripFinishReason.userStop.rawValue)
         }
+        // An interrupted camera releases its ownership, not the live trip.
+        detachVideoFromTrip()
+    }
+
+    func detachVideoFromTrip() {
+        tripOwnership = sensorManager.isCollectingNow ? .manual : .none
     }
 
     func beginManualTripDuringVideo() async {
