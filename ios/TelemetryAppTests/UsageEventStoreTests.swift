@@ -3,6 +3,17 @@ import XCTest
 
 @MainActor
 final class UsageEventStoreTests: XCTestCase {
+    func testAnalyticsDefaultOnPreservesExplicitChoice() throws {
+        let suite = "usage-preference-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertTrue(UsageAnalytics.enabledPreference(defaults))
+        defaults.set(false, forKey: "usage_analytics_opt_in_v1")
+        XCTAssertFalse(UsageAnalytics.enabledPreference(defaults))
+        defaults.set(true, forKey: "usage_analytics_opt_in_v1")
+        XCTAssertTrue(UsageAnalytics.enabledPreference(defaults))
+    }
+
     private func temporaryDirectory() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     }

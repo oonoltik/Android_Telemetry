@@ -259,12 +259,17 @@ final class UsageEventDelivery {
 
 
 /// Main-actor lifecycle coordination, independent of the driving telemetry queue.
-/// Opt-in only: no product analytics are collected before the user enables it.
+/// First-party analytics default on, matching Android. Persist explicit opt-out.
 @MainActor
 final class UsageAnalytics: ObservableObject {
     static let shared = UsageAnalytics()
     private static let consentKey = "usage_analytics_opt_in_v1"
-    @Published private(set) var isEnabled = UserDefaults.standard.bool(forKey: consentKey)
+    static func enabledPreference(_ defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: consentKey) != nil else { return true }
+        return defaults.bool(forKey: consentKey)
+    }
+
+    @Published private(set) var isEnabled = enabledPreference()
     @Published private(set) var storageError = false
 
     private var store: UsageEventStore?
