@@ -219,7 +219,7 @@ final class SensorManager: NSObject, ObservableObject {
     }
     
     // Public Alpha additive fields
-    private let crashThresholdG: Double = 1.2
+    private let crashThresholdG: Double = 3.2
 
     private let crashLogsEnabled = false
     
@@ -714,7 +714,7 @@ final class SensorManager: NSObject, ObservableObject {
     @Published var crashCount: Int = 0
 
     private var lastCrashDetectionAt: Date?
-    private let crashDetectionCooldownSec: TimeInterval = 2.0
+    private let crashDetectionCooldownSec: TimeInterval = 20.0
     
     // Public Alpha additive fields
     var currentSpeedKmhForAutoFinish: Double {

@@ -163,9 +163,9 @@ final class CrashClipCoordinator {
         self.currentVideoSessionIdProvider = currentVideoSessionIdProvider
         self.requestSegmentFinishForCrash = requestSegmentFinishForCrash
         
-//#if DEBUG
-    clearAllCrashPersistence()
-////#endif
+#if DEBUG
+        clearAllCrashPersistence()
+#endif
 
     restorePendingCrashMetadataQueue()
     restorePendingCrashVideoUploadQueue()
