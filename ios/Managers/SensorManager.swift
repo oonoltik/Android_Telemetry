@@ -61,7 +61,8 @@ final class SensorManager: NSObject, ObservableObject {
                     trackingMode: mode, transportMode: transport,
                     clientEndedAt: endedAt, tripDurationSec: duration,
                     finishReason: canonical, clientMetrics: metrics,
-                    deviceContext: context, tailActivityContext: tail
+                    deviceContext: context, tailActivityContext: tail,
+                    expectedBatches: self.createdBatchesCount
                 ) { _ in
                     Task { @MainActor in
                         if self.currentSessionId == session && !self.isCollectingNow {
@@ -217,6 +218,8 @@ final class SensorManager: NSObject, ObservableObject {
     @Published var lastAccelString: String = "—"
     @Published var accelMagnitudeString: String = "—"
     @Published var lastNetworkErrors: [String] = []
+    @Published private(set) var ingestStorageWarning = false
+    @Published private(set) var ingestStorageBlocked = false
     
     // DEBUG: driving test
     @Published var lastUserAccelString: String = "—"      // userAcceleration xyz
@@ -1412,6 +1415,20 @@ if self.debugPrintsEnabled {
 
     /// Lightweight warm-up: permissions only. Actual collection starts in startCollecting().
     func configure() {
+        NotificationCenter.default.addObserver(forName: .telemetryQueuePressure, object: nil, queue: .main) { [weak self] note in
+            guard let self else { return }
+            let blocked = note.userInfo?["persistence_failed"] as? Bool ?? false
+            self.ingestStorageBlocked = blocked
+            self.ingestStorageWarning = blocked || (note.userInfo?["pressure"] as? Bool ?? false) ||
+                (note.userInfo?["diagnostic"] as? Bool ?? false)
+            if blocked && self.isCollectingNow && !self.isTripTransitioning {
+                // Preserve pending data, stop new samples if the storage device cannot write.
+                Task { @MainActor in
+                    guard self.ingestStorageBlocked, self.isCollectingNow, !self.isTripTransitioning else { return }
+                    await self.finishImplicitTrip(reason: "unknown")
+                }
+            }
+        }
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.activityType = .automotiveNavigation
@@ -1486,7 +1503,7 @@ if self.debugPrintsEnabled {
 
 
     func startCollecting() {
-        guard !stopInProgress else { return }
+        guard !stopInProgress, !ingestStorageBlocked else { return }
         // 0) Защита от повторного Start: НЕ пересоздаём sessionId и НЕ сбрасываем буферы
         if isCollectingNow {
             #if DEBUG
@@ -1948,39 +1965,18 @@ if self.debugPrintsEnabled {
         print("[STOP] after stopAll dt=\(t0a.timeIntervalSince(t0))s")
         #endif
 
-        // 2) Если сеть оффлайн/маршрута нет — НЕ пытаемся drain/finish.
-        // Пусть всё уйдет через pending механизмы при восстановлении сети.
-        let offlineNow = !self.isNetworkSatisfied
-
-
-        if offlineNow {
-            #if DEBUG
-            print("[STOP] offline -> skip drain/finish; keep pending. dt=\(Date().timeIntervalSince(t0))s")
-            #endif
+        let stoppedSession = currentSessionId
+        // The final flush is queued on bufferQueue. Do not release the trip
+        // transition or read its final batch count until that enqueue has completed.
+        bufferQueue.async {
             DispatchQueue.main.async {
-                finish(false)
-            }
-            return
-        }
-
-        NetworkManager.shared.drainIngestQueue(timeout: 3.0, pollInterval: 0.25) { drained in
-            let t1 = Date()
-            #if DEBUG
-            print("[STOP] t1 Drain finished drained=\(drained) dt=\(t1.timeIntervalSince(t0))s")
-            #endif
-
-            #if DEBUG
-            print("[STOP] retryPendingFinishes started (background) dt=\(Date().timeIntervalSince(t0))s")
-            #endif
-
-            NetworkManager.shared.retryPendingFinishes { remaining, lastErr in
-                #if DEBUG
-                print("[STOP] retryPendingFinishes finished (background) remaining=\(remaining) lastErr=\(String(describing: lastErr))")
-                #endif
-            }
-
-            DispatchQueue.main.async {
-                finish(drained)
+                if !self.isNetworkSatisfied {
+                    finish(false)
+                    return
+                }
+                NetworkManager.shared.drainIngestQueue(sessionId: stoppedSession, timeout: 3.0, pollInterval: 0.25) { drained in
+                    finish(drained)
+                }
             }
         }
     }
@@ -4643,7 +4639,7 @@ if self.debugPrintsEnabled {
                 self.createdBatchesCount = seq + 1
             }
 
-            NetworkManager.shared.upload(batch: batch) { [weak self] result in
+            NetworkManager.shared.upload(batch: batch, persistBeforeReturning: true) { [weak self] result in
                 guard let self else { return }
                 if case .failure(let err) = result {
                     self.pushNetworkError("Upload error: \(err.localizedDescription)")

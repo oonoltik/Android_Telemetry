@@ -201,7 +201,8 @@ final class DayMonitoringManager: ObservableObject {
                 sessionId: ownedSessionId, driverId: owner, deviceId: device,
                 trackingMode: "day_monitoring", transportMode: "car",
                 clientEndedAt: endedAt, tripDurationSec: duration, finishReason: reason,
-                clientMetrics: metrics, deviceContext: context, tailActivityContext: tail
+                clientMetrics: metrics, deviceContext: context, tailActivityContext: tail,
+                expectedBatches: self.sensorManager.createdBatchesCount
             ) { _ in
                 Task { @MainActor in
                     if self.sensorManager.currentSessionId == ownedSessionId && !self.sensorManager.isCollectingNow {

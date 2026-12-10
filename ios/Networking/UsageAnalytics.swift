@@ -814,3 +814,23 @@ final class DmsUsageTracker {
                          camera: "driver", kind: kind, durationMS: duration, count: count)
     }
 }
+enum TripCompletionPolicy {
+    static func reportComplete(expected: Int?, received: Int, missing: Int?, maxSeq: Int?) -> Bool {
+        guard received > 0, (missing ?? 0) == 0 else { return false }
+        if let expected, expected > 0 {
+            guard received >= expected else { return false }
+            if let maxSeq, maxSeq < expected - 1 { return false }
+        }
+        return true
+    }
+
+    static func coverage(expected: Int, acknowledged: Int, received: Int,
+                         missing: Int?, maxSeq: Int?, queued: Bool) -> Double {
+        guard expected > 0 else { return 0 }
+        let fraction = max(0, min(1, Double(min(acknowledged, received)) / Double(expected)))
+        if queued || !reportComplete(expected: expected, received: received, missing: missing, maxSeq: maxSeq) {
+            return min(0.99, fraction)
+        }
+        return fraction
+    }
+}

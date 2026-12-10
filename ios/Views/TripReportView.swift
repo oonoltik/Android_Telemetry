@@ -38,8 +38,10 @@ struct TripReportView: View {
     }
 
     private var coverage: Double {
-        guard currentCreatedBatches > 0 else { return 0 }
-        return min(1.0, Double(currentDeliveredBatches) / Double(currentCreatedBatches))
+        TripCompletionPolicy.coverage(expected: currentCreatedBatches,
+            acknowledged: currentDeliveredBatches, received: currentReport.batches_count,
+            missing: currentReport.batches_missing_count, maxSeq: currentReport.batch_seq_max,
+            queued: currentReport.local_status == .queued)
     }
 
     private var pendingBatches: Int {
@@ -47,16 +49,16 @@ struct TripReportView: View {
     }
 
     private var serverMissingBatches: Int {
-        max(0, currentReport.batches_missing_count ?? 0)
+        max(0, currentReport.batches_missing_count ?? 0,
+            currentCreatedBatches - currentReport.batches_count)
     }
 
     private var isPartial: Bool {
-        pendingBatches > 0 || serverMissingBatches > 0
+        currentReport.local_status == .queued || pendingBatches > 0 || serverMissingBatches > 0 ||
+            (currentCreatedBatches > 0 && coverage < 1)
     }
 
-    private var shouldKeepRefreshing: Bool {
-        pendingBatches > 0 || serverMissingBatches > 0
-    }
+    private var shouldKeepRefreshing: Bool { isPartial }
 
     private var bannerTitle: String {
         isPartial ? t(.preliminaryReport) : t(.batchData)

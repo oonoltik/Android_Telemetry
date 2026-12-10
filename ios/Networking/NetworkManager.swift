@@ -22,6 +22,19 @@ final class NetworkManager {
         var euBatches: Int = 0
         var ruBatches: Int = 0
         var reportVia: DeliveryRoute? = nil
+        var acknowledgedBatchIDs: Set<String>? = nil
+
+        mutating func acknowledge(batchID: String, route: DeliveryRoute) -> Bool {
+            var ids = acknowledgedBatchIDs ?? []
+            guard ids.insert(batchID).inserted else { return false }
+            acknowledgedBatchIDs = ids
+            switch route {
+            case .eu: euBatches += 1
+            case .ru: ruBatches += 1
+            }
+            updatedAt = Date()
+            return true
+        }
         var updatedAt: Date = Date()
     }
 
@@ -111,7 +124,53 @@ final class NetworkManager {
         let batch: TelemetryBatch
     }
 
-    private var pending: [(PendingIngestItem, ((Result<Void, Error>) -> Void)?)] = []
+    // Only metadata is resident for persisted packets. Decode one payload when sending.
+    struct IngestQueueReference: Decodable, Equatable {
+        let id: String
+        let createdAt: Date
+        let sessionId: String
+        let batchSeq: Int
+        let batchID: String
+
+        private struct BatchHeader: Decodable {
+            let session_id: String
+            let batch_seq: Int
+            let batch_id: String
+        }
+        private enum CodingKeys: String, CodingKey { case id, createdAt, sessionId, batch }
+
+        init(item: PendingIngestItem) {
+            id = item.id
+            createdAt = item.createdAt
+            sessionId = item.sessionId
+            batchSeq = item.batch.batch_seq
+            batchID = item.batch.batch_id
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            createdAt = try c.decode(Date.self, forKey: .createdAt)
+            sessionId = try c.decode(String.self, forKey: .sessionId)
+            let batch = try c.decode(BatchHeader.self, forKey: .batch)
+            guard UUID(uuidString: id) != nil, batch.session_id == sessionId, batch.batch_seq >= 0 else {
+                throw DecodingError.dataCorruptedError(forKey: .batch, in: c, debugDescription: "Invalid ingest header")
+            }
+            batchSeq = batch.batch_seq
+            batchID = batch.batch_id
+        }
+    }
+
+    private var pending: [(IngestQueueReference, ((Result<Void, Error>) -> Void)?)] = []
+    private var activeIngestRef: IngestQueueReference?
+    // Emergency in-memory retention ONLY if disk persistence failed. UI stops
+    // further collection while these records cannot be durably stored.
+    private var unpersistedIngest: [String: PendingIngestItem] = [:]
+    private var storageRetry: DispatchWorkItem?
+    private var unreadableIngestFiles = Set<URL>()
+    private var rejectedIngestCount = 0
+    private var lastStorageSignature = ""
+    private let statsLock = NSLock()
 
     // MARK: - Glass game queue (same semantics as ingest)
 
@@ -139,7 +198,6 @@ final class NetworkManager {
 
     /// Soft pressure threshold. Never delete unacknowledged telemetry to enforce it.
     private let maxPendingBatches = 3000
-    private var queuePressureReported = false
 
     /// Directory for persisted ingest queue files.
     private lazy var ingestQueueDir: URL = {
@@ -163,14 +221,47 @@ final class NetworkManager {
         ingestQueueDir.appendingPathComponent("\(id).json")
     }
 
-    private func persistIngestItem(_ item: PendingIngestItem) {
-        let url = ingestItemFileURL(id: item.id)
+    @discardableResult
+    private func persistIngestItem(_ item: PendingIngestItem) -> Bool {
         do {
+            try FileManager.default.createDirectory(at: ingestQueueDir, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(item)
-            try data.write(to: url, options: [.atomic])
+            try data.write(to: ingestItemFileURL(id: item.id), options: [.atomic])
+            return true
         } catch {
-            logHandler?("[IngestQueue] persist failed id=\(item.id) err=\(error)")
+            logHandler?("[IngestQueue] persistence failed: \(error)")
+            return false
         }
+    }
+
+    private func quarantineIngestFile(_ file: URL) {
+        let rejected = ingestQueueDir.appendingPathComponent("rejected", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: rejected, withIntermediateDirectories: true)
+            let destination = rejected.appendingPathComponent(UUID().uuidString + "-" + file.lastPathComponent)
+            try FileManager.default.moveItem(at: file, to: destination)
+            rejectedIngestCount += 1
+            unreadableIngestFiles.remove(file)
+        } catch {
+            unreadableIngestFiles.insert(file)
+        }
+    }
+
+    private func retryUnpersistedLocked() {
+        dispatchPrecondition(condition: .onQueue(sendQueue))
+        storageRetry = nil
+        for item in Array(unpersistedIngest.values) {
+            if persistIngestItem(item) { unpersistedIngest.removeValue(forKey: item.id) }
+        }
+        publishStorageStateLocked()
+        if !unpersistedIngest.isEmpty { scheduleStorageRetryLocked() }
+    }
+
+    private func scheduleStorageRetryLocked() {
+        guard storageRetry == nil, !unpersistedIngest.isEmpty else { return }
+        let work = DispatchWorkItem { [weak self] in self?.retryUnpersistedLocked() }
+        storageRetry = work
+        sendQueue.asyncAfter(deadline: .now() + 15, execute: work)
     }
 
     private func removePersistedIngestItem(id: String) {
@@ -183,33 +274,63 @@ final class NetworkManager {
         }
     }
 
-    /// Load persisted items from disk (sorted by createdAt).
-    private func loadPersistedIngestQueue() -> [PendingIngestItem] {
+    /// Reconstruct the compact index one file at a time; never retain samples
+    /// from the entire backlog in RAM. The original persisted schema is unchanged.
+    private func restoreIngestIndexLocked() {
+        dispatchPrecondition(condition: .onQueue(sendQueue))
         let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: ingestQueueDir, includingPropertiesForKeys: nil) else {
-            return []
-        }
-
-        var items: [PendingIngestItem] = []
-        for f in files where f.pathExtension.lowercased() == "json" {
-            guard let data = try? Data(contentsOf: f) else {
-                logHandler?("[IngestQueue] unreadable file retained")
-                continue
+        do {
+            try fm.createDirectory(at: ingestQueueDir, withIntermediateDirectories: true)
+            let files = try fm.contentsOfDirectory(at: ingestQueueDir, includingPropertiesForKeys: nil)
+            let rejected = ingestQueueDir.appendingPathComponent("rejected", isDirectory: true)
+            rejectedIngestCount = (try? fm.contentsOfDirectory(atPath: rejected.path).count) ?? 0
+            var known = Set(pending.map { $0.0.id })
+            if let activeIngestRef { known.insert(activeIngestRef.id) }
+            unreadableIngestFiles.removeAll()
+            for f in files where f.pathExtension.lowercased() == "json" {
+                let id = f.deletingPathExtension().lastPathComponent
+                if known.contains(id) { continue }
+                autoreleasepool {
+                    guard let data = try? Data(contentsOf: f) else {
+                        unreadableIngestFiles.insert(f)
+                        return
+                    }
+                    guard let ref = try? JSONDecoder().decode(IngestQueueReference.self, from: data),
+                          ref.id == id else {
+                        quarantineIngestFile(f)
+                        return
+                    }
+                    if known.insert(ref.id).inserted { pending.append((ref, nil)) }
+                }
             }
-            guard let item = try? JSONDecoder().decode(PendingIngestItem.self, from: data) else {
-                let rejected = ingestQueueDir.appendingPathComponent("rejected", isDirectory: true)
-                try? fm.createDirectory(at: rejected, withIntermediateDirectories: true)
-                do { try fm.moveItem(at: f, to: rejected.appendingPathComponent(f.lastPathComponent)) }
-                catch { logHandler?("[IngestQueue] malformed file retained") }
-                continue
-            }
-            items.append(item)
+        } catch {
+            unreadableIngestFiles.insert(ingestQueueDir)
         }
-
-        items.sort { $0.createdAt < $1.createdAt }
-        return items
+        publishStorageStateLocked()
     }
-    
+
+    private func publishStorageStateLocked() {
+        dispatchPrecondition(condition: .onQueue(sendQueue))
+        let count = pending.count + (activeIngestRef == nil ? 0 : 1)
+        let pressure = count >= maxPendingBatches
+        let blocked = !unpersistedIngest.isEmpty
+        let diagnostic = !unreadableIngestFiles.isEmpty || rejectedIngestCount > 0
+        let signature = "\(pressure):\(blocked):\(diagnostic)"
+        guard signature != lastStorageSignature else { return }
+        lastStorageSignature = signature
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .telemetryQueuePressure, object: nil,
+                userInfo: ["pressure": pressure, "persistence_failed": blocked,
+                           "diagnostic": diagnostic, "count": count])
+        }
+    }
+
+    func hasOutstandingIngest(sessionId: String) -> Bool {
+        sendQueue.sync {
+            activeIngestRef?.sessionId == sessionId || pending.contains { $0.0.sessionId == sessionId }
+        }
+    }
+
     func loadPersistedGlassGameQueue() -> [PendingGlassGameItem] {
         let fm = FileManager.default
         let dir = glassGameQueueDir()
@@ -235,19 +356,6 @@ final class NetworkManager {
 
 
     /// Enforce hard cap on persisted queue: drop oldest on disk (and from RAM if already loaded).
-    private func enforceIngestQueueCapIfNeeded() {
-        dispatchPrecondition(condition: .onQueue(sendQueue))
-        // Preserve old and new packets. This is a soft pressure warning until the
-        // disk-backed bounded working-set policy is validated.
-        guard pending.count >= maxPendingBatches, !queuePressureReported else { return }
-        queuePressureReported = true
-        logHandler?("[IngestQueue] storage pressure: pending=\(pending.count), threshold=\(maxPendingBatches); no data deleted")
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(name: .telemetryQueuePressure,
-                object: nil, userInfo: ["count": self.maxPendingBatches])
-        }
-    }
-
     // MARK: - Finish pending store (persisted)
 
     private let finishQueue = DispatchQueue(label: "NetworkManager.finishQueue")
@@ -291,32 +399,22 @@ final class NetworkManager {
         } else {
             self.lastDeliveryRoute = .eu
         }
-        startNetworkMonitor()
-        
-        // Restore persisted ingest queue from disk
-        let restored = loadPersistedIngestQueue()
-
-        // One critical rule: all access/mutations of `pending` must happen on sendQueue
-        sendQueue.sync {
-            // Restore items (no completions after restart)
-            self.pending.append(contentsOf: restored.map { ($0, nil) })
-            self.sortPendingQueueByPriorityLocked()
-
-            // Apply cap immediately to avoid RAM spike on startup if disk queue is huge
-            if self.pending.count > self.maxPendingBatches {
-                self.enforceIngestQueueCapIfNeeded()
-            }
+        // Restoration precedes any new enqueue; run it off the launch/UI thread.
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            self.restoreIngestIndexLocked()
+            self.kickoffIfNeeded()
         }
-
-        // Kick off uploader (async) if we have anything to send
-        if !restored.isEmpty {
-            sendQueue.async { [weak self] in
+        startNetworkMonitor()
+        NotificationCenter.default.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                                               object: nil, queue: nil) { [weak self] _ in
+            self?.sendQueue.async { [weak self] in
                 guard let self else { return }
-                self.logHandler?("[IngestQueue] restored=\(restored.count) pending=\(self.pending.count)")
+                self.restoreIngestIndexLocked()
                 self.kickoffIfNeeded()
             }
         }
-        
+
         if pendingFinishCount() > 0 { scheduleRecovery(reason: "app launch") }
 
         // Restore persisted glass-game queue from disk
@@ -351,7 +449,10 @@ final class NetworkManager {
             let restored = satisfied && !self.lastPathSatisfied
             self.sendQueue.async {
                 self.ingestNetworkAvailable = satisfied
-                if restored { self.ingestRetrySchedule.reset() }
+                if restored {
+                    self.ingestRetrySchedule.reset()
+                    if !self.unreadableIngestFiles.isEmpty { self.restoreIngestIndexLocked() }
+                }
                 self.kickoffIfNeeded()
             }
             if restored { self.scheduleRecovery(reason: "network restored") }
@@ -514,6 +615,7 @@ final class NetworkManager {
     ///
     /// Возвращает `true`, если удалось дождаться полного drain до истечения timeout.
     func drainIngestQueue(
+        sessionId: String? = nil,
         timeout: TimeInterval = 25,
         pollInterval: TimeInterval = 0.25,
         completion: @escaping (_ drained: Bool) -> Void
@@ -522,8 +624,13 @@ final class NetworkManager {
         let interval = max(0.05, pollInterval)
 
         func isDrainedNow() -> Bool {
+            if let sessionId {
+                return !hasOutstandingIngest(sessionId: sessionId)
+            }
             let inflight = getInflight()
-            let queueEmpty = sendQueue.sync { self.pending.isEmpty && !self.isUploading }
+            let queueEmpty = sendQueue.sync {
+                self.pending.isEmpty && !self.isUploading && self.unreadableIngestFiles.isEmpty
+            }
             return inflight == 0 && queueEmpty
         }
 
@@ -606,40 +713,28 @@ final class NetworkManager {
 
     func upload(
         batch: TelemetryBatch,
+        persistBeforeReturning: Bool = false,
         completion: ((Result<Void, Error>) -> Void)? = nil
     ) {
-        sendQueue.async { [weak self] in
+        let enqueue = { [weak self] in
             guard let self else { return }
-
-            let item = PendingIngestItem(
-                id: UUID().uuidString,
-                createdAt: Date(),
-                sessionId: batch.session_id,
-                batch: batch
-            )
-
-            // 1) Persist first (so we survive crash/kill)
-            self.persistIngestItem(item)
-
-            // 2) Enqueue in memory
-            self.pending.append((item, completion))
-            self.sortPendingQueueByPriorityLocked()
-
-            // 3) RAM warning (after append so it's accurate)
-            if self.pending.count >= self.maxPendingBatches {
-                self.logHandler?("[IngestQueue] RAM pending reached hard cap count=\(self.pending.count) cap=\(self.maxPendingBatches)")
+            let item = PendingIngestItem(id: UUID().uuidString, createdAt: Date(),
+                                         sessionId: batch.session_id, batch: batch)
+            if !self.persistIngestItem(item) {
+                self.unpersistedIngest[item.id] = item
+                self.scheduleStorageRetryLocked()
             }
-
-            // 4) Enforce hard cap (disk + memory) only when we actually overflow
-            if self.pending.count > self.maxPendingBatches {
-                self.enforceIngestQueueCapIfNeeded()
-            }
-
-            // 5) Kickoff uploader
+            self.pending.append((IngestQueueReference(item: item), completion))
+            self.publishStorageStateLocked()
             self.kickoffIfNeeded()
         }
+        if persistBeforeReturning {
+            sendQueue.sync(execute: enqueue)
+        } else {
+            sendQueue.async(execute: enqueue)
+        }
     }
-    
+
     private func enqueueGlassGameItem(_ item: PendingGlassGameItem, completion: ((Result<Void, Error>) -> Void)?) {
         pendingGlassGame.append((item, completion))
         persistGlassGameItem(item)
@@ -695,8 +790,36 @@ final class NetworkManager {
             return
         }
 
+        let (ref, completion) = pending.remove(at: index)
+        let item: PendingIngestItem
+        if let memory = unpersistedIngest[ref.id] {
+            item = memory
+        } else {
+            let file = ingestItemFileURL(id: ref.id)
+            guard let data = try? Data(contentsOf: file) else {
+                pending.append((ref, completion))
+                ingestRetrySchedule.deferRetry(id: ref.id, now: Date())
+                unreadableIngestFiles.insert(file)
+                publishStorageStateLocked()
+                sendQueue.async { self.kickoffIfNeeded() }
+                return
+            }
+            guard let decoded = try? JSONDecoder().decode(PendingIngestItem.self, from: data),
+                  IngestQueueReference(item: decoded) == ref else {
+                quarantineIngestFile(file)
+                ingestRetrySchedule.acknowledge(id: ref.id)
+                publishStorageStateLocked()
+                if let completion {
+                    DispatchQueue.main.async { completion(.failure(URLError(.cannotDecodeContentData))) }
+                }
+                sendQueue.async { self.kickoffIfNeeded() }
+                return
+            }
+            unreadableIngestFiles.remove(file)
+            item = decoded
+        }
         isUploading = true
-        let (item, completion) = pending.remove(at: index)
+        activeIngestRef = ref
         performUpload(batch: item.batch, attempt: 0) { [weak self] result in
             guard let self else { return }
             if let completion {
@@ -705,16 +828,21 @@ final class NetworkManager {
             self.sendQueue.async {
                 switch result {
                 case .success:
-                    self.ingestRetrySchedule.acknowledge(id: item.id)
-                    self.removePersistedIngestItem(id: item.id)
+                    self.ingestRetrySchedule.acknowledge(id: ref.id)
+                    self.unpersistedIngest.removeValue(forKey: ref.id)
+                    self.removePersistedIngestItem(id: ref.id)
                 case .failure:
                     // Keep the original batch_id and sequence. A failed item cannot
                     // starve other eligible items, and does not require an app restart.
-                    self.ingestRetrySchedule.deferRetry(id: item.id, now: Date())
-                    self.pending.append((item, nil))
+                    self.ingestRetrySchedule.deferRetry(id: ref.id, now: Date())
+                    self.pending.append((ref, nil))
                 }
+                self.activeIngestRef = nil
                 self.isUploading = false
-                if self.pending.count < self.maxPendingBatches { self.queuePressureReported = false }
+                self.publishStorageStateLocked()
+                if self.hasPendingFinish(sessionId: ref.sessionId) {
+                    self.scheduleRecovery(reason: "ingest progress")
+                }
                 self.kickoffIfNeeded()
             }
         }
@@ -813,7 +941,7 @@ if attempt == 0 {
                         case .success(let (route, http, data)):
                             // Keep idempotency: 409 == success
                             if http.statusCode == 409 {
-                                self.onBatchDelivered(sessionId: batch.session_id, route: route)
+                                self.onBatchDelivered(sessionId: batch.session_id, batchID: batch.batch_id, route: route)
                                 self.publishIngestTotalsIfPresent(data: data, fallbackSessionId: batch.session_id)
 
                                 DispatchQueue.main.async { completion(.success(())) }
@@ -821,7 +949,7 @@ if attempt == 0 {
                             }
 
                             if (200...299).contains(http.statusCode), http.statusCode != 202 {
-                                self.onBatchDelivered(sessionId: batch.session_id, route: route)
+                                self.onBatchDelivered(sessionId: batch.session_id, batchID: batch.batch_id, route: route)
                                 self.publishIngestTotalsIfPresent(data: data, fallbackSessionId: batch.session_id)
 
                                 DispatchQueue.main.async { completion(.success(())) }
@@ -1043,6 +1171,7 @@ if attempt == 0 {
         deviceContext: [String: Any]? = nil,
         
         tailActivityContext: [String: Any]? = nil,
+        expectedBatches: Int? = nil,
 
         completion: @escaping (Result<TripReport, Error>) -> Void
     ) {
@@ -1069,18 +1198,19 @@ if attempt == 0 {
             ios_version: iosVersion(),
             device_model: deviceModelIdentifier(),
             locale: localeId(),
-            timezone: timeZoneId()
+            timezone: timeZoneId(),
+            expected_batches_count: expectedBatches
         )
         
-        // Preserve finish before attempting network I/O, including process termination.
+        if isFinishCompleted(sessionId) {
+            DispatchQueue.main.async { completion(.failure(httpStatus(code: 208, body: "finish already complete"))) }
+            return
+        }
+        // Persist the immutable finish request before attempting network I/O.
         upsertPendingFinish(pending)
 
-        // === IMPORTANT: do not send finish until at least one batch is DELIVERED ===
-        let stats = getDeliveryStats(sessionId: sessionId)
-        let deliveredBatches = stats.euBatches + stats.ruBatches
-        
-        if deliveredBatches == 0 {
-            self.scheduleRecovery(reason: "finish queued (no delivered batches yet)")
+        if !canAttemptFinish(pending) {
+            self.scheduleRecovery(reason: "finish queued (waiting for own ingest)")
 
             let queuedReport = TripReport.queued(
                 sessionId: sessionId,
@@ -1099,10 +1229,15 @@ if attempt == 0 {
         startFinishAttempt(pending, completion: completion)
     }
 
+    private func canAttemptFinish(_ pending: PendingTripFinish) -> Bool {
+        let stats = getDeliveryStats(sessionId: pending.session_id)
+        return stats.euBatches + stats.ruBatches > 0 && !hasOutstandingIngest(sessionId: pending.session_id)
+    }
+
     private func startFinishAttempt(_ pending: PendingTripFinish,
                                     completion: @escaping (Result<TripReport, Error>) -> Void) {
         finishQueue.async {
-            guard !self.activeFinishSessions.contains(pending.session_id) else {
+            guard !self.activeFinishSessions.contains(pending.session_id), self.canAttemptFinish(pending) else {
                 DispatchQueue.main.async {
                     completion(.failure(httpStatus(code: 202, body: "finish already in progress")))
                 }
@@ -1200,9 +1335,7 @@ if attempt == 0 {
             self.finishRecoveryRunning = true
             let items = self.loadPendingFinishes().sorted { $0.created_at < $1.created_at }
             let ready = items.filter {
-                let stats = self.getDeliveryStats(sessionId: $0.session_id)
-                return stats.euBatches + stats.ruBatches > 0 &&
-                    !self.activeFinishSessions.contains($0.session_id)
+                self.canAttemptFinish($0) && !self.activeFinishSessions.contains($0.session_id)
             }
             // Never wait on a semaphore on finishQueue: ACK removal and other
             // trips must be able to progress while a request is outstanding.
@@ -1580,12 +1713,11 @@ if let json = String(data: bodyData, encoding: .utf8) {
                                                 (report.samples_count == 0) &&
                                                 (report.events_count == 0)
 
-                                            if isEarlyEmpty {
-                                                queuePendingAndRetry(
-                                                    "2xx but empty report (ingest not caught up yet)",
-                                                    202,
-                                                    "finish accepted but report empty; will retry (session=\(pending.session_id))"
-                                                )
+                                            if isEarlyEmpty || report.session_id != pending.session_id ||
+                                                !TripCompletionPolicy.reportComplete(expected: pending.expected_batches_count,
+                                                    received: report.batches_count, missing: report.batches_missing_count,
+                                                    maxSeq: report.batch_seq_max) {
+                                                queuePendingAndRetry("report incomplete", 202, "finish queued: incomplete report")
                                                 return
                                             }
 
@@ -1730,6 +1862,8 @@ if let json = String(data: bodyData, encoding: .utf8) {
 
 
     private func recordReportDelivery(sessionId: String, route: DeliveryRoute) {
+        statsLock.lock()
+        defer { statsLock.unlock() }
         var s = loadDeliveryStats(sessionId: sessionId) ?? DeliveryStats()
         s.reportVia = route
         s.updatedAt = Date()
@@ -2054,8 +2188,8 @@ if let json = String(data: bodyData, encoding: .utf8) {
 
             if lPriority && rPriority {
                 if li.sessionId == ri.sessionId {
-                    if li.batch.batch_seq != ri.batch.batch_seq {
-                        return li.batch.batch_seq < ri.batch.batch_seq
+                    if li.batchSeq != ri.batchSeq {
+                        return li.batchSeq < ri.batchSeq
                     }
                     return li.createdAt < ri.createdAt
                 }
@@ -2067,35 +2201,15 @@ if let json = String(data: bodyData, encoding: .utf8) {
         }
     }
 
-    @discardableResult
-    private func recordBatchDeliveryReturningStats(sessionId: String, route: DeliveryRoute) -> DeliveryStats {
-        var s = loadDeliveryStats(sessionId: sessionId) ?? DeliveryStats()
-        switch route {
-        case .eu:
-            s.euBatches += 1
-        case .ru:
-            s.ruBatches += 1
-        }
-        s.updatedAt = Date()
+    private func onBatchDelivered(sessionId: String, batchID: String, route: DeliveryRoute) {
+        statsLock.lock()
+        var stats = loadDeliveryStats(sessionId: sessionId) ?? DeliveryStats()
+        let added = stats.acknowledge(batchID: batchID, route: route)
+        if added { saveDeliveryStats(sessionId: sessionId, stats) }
+        statsLock.unlock()
         lastDeliveryRoute = route
-        saveDeliveryStats(sessionId: sessionId, s)
-        return s
-    }
-
-    private func onBatchDelivered(sessionId: String, route: DeliveryRoute) {
-        let before = loadDeliveryStats(sessionId: sessionId) ?? DeliveryStats()
-        let after = recordBatchDeliveryReturningStats(sessionId: sessionId, route: route)
-
-        guard hasPendingFinish(sessionId: sessionId) else { return }
-
-        let beforeDelivered = before.euBatches + before.ruBatches
-        let afterDelivered = after.euBatches + after.ruBatches
-
-        if beforeDelivered == 0 && afterDelivered > 0 {
-            logHandler?("[Recovery] first delivered batch for pending finish session=\(sessionId) route=\(route.rawValue) -> schedule immediate finish retry")
-            scheduleRecovery(reason: "first delivered batch for pending finish session=\(sessionId)")
-        } else {
-            logHandler?("[Recovery] delivered batch for pending finish session=\(sessionId) route=\(route.rawValue)")
+        if hasPendingFinish(sessionId: sessionId) {
+            scheduleRecovery(reason: "batch acknowledged")
         }
     }
 

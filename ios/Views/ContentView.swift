@@ -599,11 +599,18 @@ struct ContentView: View {
                  
                     // ===== Start / Stop =====
                     
+                    if sensorManager.ingestStorageWarning {
+                        Label(t(sensorManager.ingestStorageBlocked ? .telemetryStorageBlocked : .telemetryStorageWarning),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundColor(.orange)
+                            .padding(.horizontal)
+                    }
                     if trackingMode == .singleTrip {
                         _StartStopControlsView(
                             startTitle: t(.start),
                             stopTitle: t(.stop),
-                            canStart: !sensorManager.isTripTransitioning && (!sensorManager.isCollectingNow || dashcamManager.allowsManualTripStartDuringVideo) && !sensorManager.driverId.isEmpty,
+                            canStart: !sensorManager.ingestStorageBlocked && !sensorManager.isTripTransitioning && (!sensorManager.isCollectingNow || dashcamManager.allowsManualTripStartDuringVideo) && !sensorManager.driverId.isEmpty,
                             canStop: sensorManager.isCollectingNow && !dashcamManager.shouldBlockTripStopButton && !isStopFlowActive && !stopLockedUntilNextStart,
                             onStart: {
                                 guard !sensorManager.isTripTransitioning else { return }
@@ -1590,7 +1597,8 @@ struct ContentView: View {
                 finishReason: stoppedReason,
                 clientMetrics: stoppedMetrics,
                 deviceContext: deviceContextSnapshot,
-                tailActivityContext: tailActivityContext
+                tailActivityContext: tailActivityContext,
+                expectedBatches: sensorManager.createdBatchesCount
             ) { result in
 
                 let t3 = Date()
@@ -1754,7 +1762,8 @@ case .failure(let error):
                 finishReason: stoppedReason,
                 clientMetrics: stoppedMetrics,
                 deviceContext: deviceContextSnapshot,
-                tailActivityContext: tailActivityContext
+                tailActivityContext: tailActivityContext,
+                expectedBatches: sensorManager.createdBatchesCount
             ) { result in
                 
                 // t3: finishTrip completed (success/error)
@@ -1818,12 +1827,17 @@ case .failure(let error):
                                 let delivered = stats.euBatches + stats.ruBatches
                                 
                                 // If complete, stop polling
-                                if created > 0, delivered >= created {
+                                if created > 0, delivered >= created, let report = self.tripReport,
+                                   report.local_status == .ready,
+                                   TripCompletionPolicy.reportComplete(expected: created,
+                                       received: report.batches_count, missing: report.batches_missing_count,
+                                       maxSeq: report.batch_seq_max) {
                                     return
                                 }
 
                                 // Poll interval
                                 try? await Task.sleep(nanoseconds: 5_000_000_000)
+                                guard !Task.isCancelled, self.stopRequestId == localReqId else { return }
 
                                 NetworkManager.shared.fetchTripReport(
                                     deviceId: sensorManager.deviceIdForDisplay,

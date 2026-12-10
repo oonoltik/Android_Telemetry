@@ -1523,7 +1523,10 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
         Task { @MainActor in
             let usageRef = segmentUsageRefs.removeValue(forKey: outputFileURL)
             // A late completion from another recording must not clear the new segment.
-            if let currentSegmentURL, currentSegmentURL != outputFileURL {
+            let belongsToOtherVideo = usageRef.map { ref in
+                activeVideoSessionId != nil && activeVideoSessionId != ref.video
+            } ?? false
+            if belongsToOtherVideo || (currentSegmentURL != nil && currentSegmentURL != outputFileURL) {
                 if let ref = usageRef {
                     emitSegmentUsage("video_error", ref: ref, result: "stale_callback")
                 }

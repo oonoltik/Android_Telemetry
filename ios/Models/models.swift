@@ -424,6 +424,7 @@ struct PendingTripFinish: Codable, Identifiable, Equatable {
     let device_model: String?
     let locale: String?
     let timezone: String?
+    var expected_batches_count: Int? = nil // local-only completion gate
 }
 
 struct ClientAggMetric: Codable, Equatable {
