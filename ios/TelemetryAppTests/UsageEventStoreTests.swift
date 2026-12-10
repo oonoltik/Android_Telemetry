@@ -24,6 +24,39 @@ final class UsageEventStoreTests: XCTestCase {
     private func ack(_ ids: [String]) throws -> Data {
         try JSONEncoder().encode(UsageEventAcknowledgement(accepted_event_ids: ids))
     }
+    func testQueueWithRelativeBaseURL() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let relative = URL(fileURLWithPath: "outbox", isDirectory: true,
+                           relativeTo: root.appendingPathComponent("", isDirectory: true))
+        let store = try UsageEventStore(directory: relative)
+        let e = try event()
+        try store.append(e)
+        XCTAssertEqual(try store.pending(), [e])
+    }
+
+    func testRecoveryOfLocalQuarantineKeepsServerRejectedAndInvalidFiles() throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try UsageEventStore(directory: dir)
+        let valid = try event(1), serverRejected = try event(2)
+        let quarantine = dir.appendingPathComponent("rejected", isDirectory: true)
+        let legacy = quarantine.appendingPathComponent(UUID().uuidString + ".json")
+        try JSONEncoder().encode(valid).write(to: legacy)
+        let invalid = quarantine.appendingPathComponent(UUID().uuidString + ".json")
+        try Data("invalid".utf8).write(to: invalid)
+        try store.append(serverRejected)
+        try store.quarantine(serverRejected)
+        let reopened = try UsageEventStore(directory: dir)
+        XCTAssertEqual(try reopened.pending(), [valid])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: invalid.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath:
+            quarantine.appendingPathComponent(serverRejected.event_id + ".json").path))
+        let again = try UsageEventStore(directory: dir)
+        XCTAssertEqual(try again.pending(), [valid])
+    }
+
     func testPersistentIdentityAndIdempotentAppend() throws {
         let dir = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

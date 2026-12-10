@@ -68,8 +68,9 @@ struct UsageEvent: Codable, Equatable {
             return (0...max).contains(value)
         }
         guard let id = UUID(uuidString: event_id), id.uuidString.lowercased() == event_id,
-              Self.allowedTypes.contains(event_type), platform == "ios", occurred_at_ms >= 0,
-              app_build >= 0, token(app_version, 32), token(video_session_id, 36),
+              Self.allowedTypes.contains(event_type), platform == "ios",
+              occurred_at_ms > 0, occurred_at_ms <= 4_102_444_800_000,
+              app_build > 0, app_build < 2_147_483_648, token(app_version, 32), token(video_session_id, 36),
               token(trip_session_id, 64), token(kind, 64), token(result, 32),
               camera == nil || camera == "road" || camera == "driver",
               inRange(duration_ms, 604_800_000), inRange(count, 1_000_000_000),
@@ -98,6 +99,31 @@ final class UsageEventStore {
         self.directory = directory
         quarantineDirectory = directory.appendingPathComponent("rejected", isDirectory: true)
         try fm.createDirectory(at: quarantineDirectory, withIntermediateDirectories: true)
+        try recoverLocallyQuarantinedEvents()
+    }
+
+    /// Older clients compared URL objects, including their base-URL representation.
+    /// Their local quarantine used a random UUID filename. Recover only valid events
+    /// with that distinct filename convention; server-rejected events keep their ID
+    /// filename and must not be replayed automatically.
+    private func recoverLocallyQuarantinedEvents() throws {
+        for path in try fm.contentsOfDirectory(at: quarantineDirectory, includingPropertiesForKeys: nil)
+            where path.pathExtension == "json" {
+            let stem = path.deletingPathExtension().lastPathComponent
+            guard UUID(uuidString: stem) != nil else { continue }
+            guard let data = try? Data(contentsOf: path),
+                  let event = try? JSONDecoder().decode(UsageEvent.self, from: data),
+                  (try? event.validate()) != nil,
+                  stem.lowercased() != event.event_id else { continue }
+            // Append is idempotent and checks payload equality. Do not lose data
+            // if storage is unavailable or an existing file conflicts.
+            do {
+                try append(event)
+                try fm.removeItem(at: path)
+            } catch {
+                continue
+            }
+        }
     }
 
     private func url(_ id: String) -> URL {
@@ -124,7 +150,11 @@ final class UsageEventStore {
             do {
                 event = try JSONDecoder().decode(UsageEvent.self, from: data)
                 try event.validate()
-                guard path == url(event.event_id) else { throw StoreError.conflictingEvent }
+                // Enumeration is already scoped to directory. Compare canonical
+                // filename rather than URL representations (/private/var, base URL).
+                guard path.lastPathComponent == event.event_id + ".json" else {
+                    throw StoreError.conflictingEvent
+                }
             } catch {
                 // Preserve malformed records separately; do not block healthy ones.
                 try fm.moveItem(at: path, to: quarantineDirectory.appendingPathComponent(UUID().uuidString + ".json"))
