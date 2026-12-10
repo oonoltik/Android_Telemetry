@@ -568,7 +568,9 @@ struct ContentView: View {
                         .cornerRadius(12)
                     }
                     
-                    if FeatureFlags.isDeveloperBuild {
+                    // Manual / automatic trips are public features.
+                    // Developer diagnostics remain separately gated.
+                    Group {
                         Picker("", selection: Binding(
                             get: { trackingModeRaw },
                             set: { raw in
@@ -589,6 +591,8 @@ struct ContentView: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        .disabled(sensorManager.isCollectingNow || sensorManager.isTripTransitioning)
+                        .accessibilityIdentifier("trip_tracking_mode")
                         .padding(.horizontal)
                     }
                         
@@ -882,20 +886,23 @@ struct ContentView: View {
                                 }
                             }
 
-                            Button {
-                                dayMonitoring.setEnabled(!dayMonitoring.isEnabled)
-                            } label: {
-                                Text(dayMonitoring.isEnabled ? t(.disableMonitoring) : t(.enableMonitoring))
-                                    .frame(maxWidth: .infinity)
-                                    .padding()
-                            }
-                            .buttonStyle(.borderedProminent)
+                            Toggle(t(.monitoring), isOn: Binding(
+                                get: { dayMonitoring.isEnabled },
+                                set: { dayMonitoring.setEnabled($0) }
+                            ))
+                            .accessibilityIdentifier("automatic_trip_monitoring")
+                            Text(t(.dayMonitoringNote))
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
-                            if FeatureFlags.isDeveloperBuild {
-                                Text(t(.dayMonitoringNote))
+                            if dayMonitoring.isEnabled && !sensorManager.isLocationAlwaysAuthorized {
+                                Text(t(.alwaysRequiredMessage))
                                     .font(.footnote)
-                                    .foregroundColor(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .foregroundColor(.orange)
+                                Button(t(.openIOSSettings)) {
+                                    sensorManager.openSystemSettings()
+                                }
                             }
                         }
                         .padding(.horizontal)

@@ -895,11 +895,13 @@ final class SensorManager: NSObject, ObservableObject {
 
     // MARK: - Trip elapsed timer (UI counter independent from motion)
     private var tripElapsedTimer: DispatchSourceTimer?
+    private let operationalUsage = OperationalUsage()
     private let tripElapsedQueue = DispatchQueue(label: "SensorManager.tripElapsedTimer")
 
     private func startTripElapsedTimer() {
         stopTripElapsedTimer()
 
+        let timerSession = currentSessionId
         let t = DispatchSource.makeTimerSource(queue: tripElapsedQueue)
         t.schedule(deadline: .now(), repeating: 1.0, leeway: .milliseconds(200))
         t.setEventHandler { [weak self] in
@@ -907,8 +909,10 @@ final class SensorManager: NSObject, ObservableObject {
             guard let startedAt = self.tripStartedAt else { return }
             let elapsed = Int(Date().timeIntervalSince(startedAt))
             DispatchQueue.main.async {
+                guard self.isCollectingNow, self.currentSessionId == timerSession else { return }
                 self.currentTripElapsedSec = max(0, elapsed)
-                
+                self.operationalUsage.tick(sessionID: timerSession)
+
 #if DEBUG
 if self.debugPrintsEnabled {
     print("BRAKE:", self.brakeCount,
@@ -1505,6 +1509,7 @@ if self.debugPrintsEnabled {
 
         sessionId = UUID().uuidString
         activeTripDriverId = resolvedDriverId()
+        operationalUsage.begin(sessionID: sessionId)
         UsageAnalytics.shared.record("trip_started", tripSessionID: sessionId, kind: trackingMode)
         
 #if DEBUG
@@ -1906,6 +1911,7 @@ if self.debugPrintsEnabled {
         }
 
         flushBuffersNow(enqueueAndWait: true, waitTimeoutSec: 0.8)
+        operationalUsage.end(sessionID: sessionId)
         UsageAnalytics.shared.record("trip_stopped", tripSessionID: sessionId,
             kind: trackingMode, result: TripEndReason.canonical(reason),
             durationMS: Int64(max(0, currentTripElapsedSec)) * 1000)
@@ -4471,6 +4477,7 @@ if self.debugPrintsEnabled {
 
     private func startNetworkMonitor() {
             let m = NWPathMonitor()
+            let monitorSession = currentSessionId
             self.pathMonitor = m
             m.pathUpdateHandler = { [weak self] path in
                 guard let self else { return }
@@ -4497,7 +4504,9 @@ if self.debugPrintsEnabled {
             }
                 
             DispatchQueue.main.async {
+                guard self.isCollectingNow, self.currentSessionId == monitorSession else { return }
                 self.isNetworkSatisfied = (status == "satisfied")
+                self.operationalUsage.observeNetwork(sessionID: monitorSession, status: status)
             }
 
         }
@@ -4755,6 +4764,11 @@ extension SensorManager: CLLocationManagerDelegate {
     
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
+        // Diagnostic quality is measured before the existing scoring filter.
+        if isCollectingNow {
+            operationalUsage.observeFix(sessionID: currentSessionId, timestamp: loc.timestamp,
+                                        accuracy: loc.horizontalAccuracy)
+        }
 
         // 1) отсекаем кэш/старьё (критично для фона/возврата из фона)
         let age = Date().timeIntervalSince(loc.timestamp)

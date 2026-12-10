@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import Network
+import UIKit
 
 /// Product analytics only. No driver/device identifiers, coordinates, images or tokens.
 struct UsageEvent: Codable, Equatable {
@@ -264,6 +265,7 @@ final class UsageAnalytics: ObservableObject {
     private var deviceID = ""
     private var worker: Task<Void, Never>?
     private var generation = UUID()
+    private(set) var consentEpoch = UUID()
     private var monitor: NWPathMonitor?
     private var lastPhase: String?
     private var lastVersion: String?
@@ -305,6 +307,7 @@ final class UsageAnalytics: ObservableObject {
 
     func setEnabled(_ enabled: Bool) {
         guard isEnabled != enabled else { return }
+        consentEpoch = UUID()
         isEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: Self.consentKey)
         if enabled {
@@ -467,5 +470,198 @@ struct TelemetryRetrySchedule {
     mutating func reset() {
         deadlines.removeAll()
         failures.removeAll()
+    }
+}
+
+/// Operational measurements are aggregated only while a trip is observed.
+/// No coordinates, raw sensor samples, SSIDs or battery identifiers leave this module.
+struct OperationalUsageTracker {
+    struct Event: Equatable {
+        let type: String
+        var kind: String? = nil
+        var result: String? = nil
+        var durationMS: Int64? = nil
+        var count: Int64? = nil
+    }
+    private var lastTick: TimeInterval?
+    private var gps: (String, TimeInterval)?
+    private var network: (String, TimeInterval)?
+    private var thermal: String?
+    private var battery: (Double, Bool, TimeInterval)?
+    private var drain = 0.0
+    private var measured: TimeInterval = 0
+
+    static func gpsState(age: TimeInterval?, accuracy: Double?) -> String {
+        guard let age, age.isFinite, (-5...15).contains(age),
+              let accuracy, accuracy.isFinite, accuracy >= 0 else { return "fix_missing" }
+        return accuracy > 100 ? "poor_accuracy" : "fix_available"
+    }
+
+    static func networkState(pathStatus: String?) -> String {
+        switch pathStatus {
+        case "satisfied": return "not_validated"
+        case "unsatisfied", "requires_connection": return "unavailable"
+        default: return "unknown"
+        }
+    }
+
+    private func ms(_ seconds: TimeInterval) -> Int64 {
+        Int64(min(604800, max(0, seconds)) * 1000)
+    }
+
+    private mutating func flushStates(at now: TimeInterval) -> [Event] {
+        var events: [Event] = []
+        if let gps {
+            events.append(Event(type: "gps_state_duration", kind: gps.0, durationMS: ms(now - gps.1)))
+        }
+        if let network {
+            events.append(Event(type: "network_state_duration", kind: network.0, durationMS: ms(now - network.1)))
+        }
+        if measured > 0 {
+            events.append(Event(type: "battery_discharge", kind: "net_basis_points",
+                                durationMS: ms(measured), count: Int64((max(0, drain) * 10000).rounded())))
+        }
+        gps = nil
+        network = nil
+        thermal = nil
+        battery = nil
+        drain = 0
+        measured = 0
+        return events
+    }
+
+    mutating func tick(now: TimeInterval, gps nextGPS: String, network nextNetwork: String,
+                       thermal nextThermal: String, batteryLevel: Double?, charging: Bool?) -> [Event] {
+        guard now.isFinite else { return [] }
+        var events: [Event] = []
+        if let last = lastTick {
+            if now - last < 5 && now >= last { return [] }
+            // iOS suspension is not observed coverage. Never claim a GPS/network
+            // state or battery measurement for a long unobserved gap.
+            if now - last > 15 || now < last { events += flushStates(at: last) }
+        }
+        lastTick = now
+        if gps?.0 != nextGPS {
+            if let gps {
+                events.append(Event(type: "gps_state_duration", kind: gps.0, durationMS: ms(now - gps.1)))
+            }
+            gps = (nextGPS, now)
+            events.append(Event(type: "gps_state_changed", kind: nextGPS))
+        }
+        if network?.0 != nextNetwork {
+            if let network {
+                events.append(Event(type: "network_state_duration", kind: network.0, durationMS: ms(now - network.1)))
+            }
+            network = (nextNetwork, now)
+            events.append(Event(type: "network_state_changed", kind: nextNetwork))
+        }
+        if thermal != nextThermal {
+            thermal = nextThermal
+            // iOS and Android thermal enums differ. Keep platform-specific semantics.
+            events.append(Event(type: "thermal_status", kind: "ios_thermal_state", result: nextThermal))
+        }
+        if let level = batteryLevel, level.isFinite, (0...1).contains(level), let charging {
+            if let previous = battery, !previous.1, !charging {
+                drain += previous.0 - level
+                measured += max(0, now - previous.2)
+            }
+            battery = (level, charging, now)
+        } else {
+            battery = nil
+        }
+        return events
+    }
+
+    mutating func end(now: TimeInterval) -> [Event] {
+        guard let last = lastTick else { return [] }
+        let end = now >= last && now - last <= 5 ? now : last
+        let events = flushStates(at: end)
+        lastTick = nil
+        return events
+    }
+}
+
+@MainActor
+final class OperationalUsage {
+    private var trip: String?
+    private var consentEpoch: UUID?
+    private var tracker = OperationalUsageTracker()
+    private var fixAt: Date?
+    private var accuracy: Double?
+    private var pathStatus: String?
+
+    func begin(sessionID: String) {
+        trip = sessionID
+        consentEpoch = UsageAnalytics.shared.consentEpoch
+        tracker = OperationalUsageTracker()
+        fixAt = nil
+        accuracy = nil
+        pathStatus = nil
+    }
+
+    private func refreshConsent() -> Bool {
+        let analytics = UsageAnalytics.shared
+        if consentEpoch != analytics.consentEpoch {
+            consentEpoch = analytics.consentEpoch
+            tracker = OperationalUsageTracker()
+            fixAt = nil
+            accuracy = nil
+            pathStatus = nil
+        }
+        return analytics.isEnabled
+    }
+
+    func observeFix(sessionID: String, timestamp: Date, accuracy: Double) {
+        guard trip == sessionID, refreshConsent() else { return }
+        fixAt = timestamp
+        self.accuracy = accuracy
+    }
+
+    func observeNetwork(sessionID: String, status: String) {
+        guard trip == sessionID, refreshConsent() else { return }
+        pathStatus = status
+    }
+
+    func tick(sessionID: String) {
+        guard trip == sessionID, refreshConsent() else { return }
+        let battery = UIDevice.current
+        let charging: Bool?
+        switch battery.batteryState {
+        case .unplugged: charging = false
+        case .charging, .full: charging = true
+        default: charging = nil
+        }
+        let thermal: String
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: thermal = "nominal"
+        case .fair: thermal = "fair"
+        case .serious: thermal = "serious"
+        case .critical: thermal = "critical"
+        @unknown default: thermal = "unknown"
+        }
+        let events = tracker.tick(now: ProcessInfo.processInfo.systemUptime,
+            gps: OperationalUsageTracker.gpsState(age: fixAt.map { Date().timeIntervalSince($0) }, accuracy: accuracy),
+            network: OperationalUsageTracker.networkState(pathStatus: pathStatus),
+            thermal: thermal, batteryLevel: Double(battery.batteryLevel), charging: charging)
+        emit(events, sessionID: sessionID)
+    }
+
+    func end(sessionID: String) {
+        guard trip == sessionID else { return }
+        if refreshConsent() {
+            emit(tracker.end(now: ProcessInfo.processInfo.systemUptime), sessionID: sessionID)
+        }
+        trip = nil
+        fixAt = nil
+        accuracy = nil
+        pathStatus = nil
+        tracker = OperationalUsageTracker()
+    }
+
+    private func emit(_ events: [OperationalUsageTracker.Event], sessionID: String) {
+        for e in events {
+            UsageAnalytics.shared.record(e.type, tripSessionID: sessionID, kind: e.kind,
+                result: e.result, durationMS: e.durationMS, count: e.count)
+        }
     }
 }
