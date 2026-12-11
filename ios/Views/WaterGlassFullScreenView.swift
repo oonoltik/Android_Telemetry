@@ -31,98 +31,75 @@ struct WaterGlassFullScreenView: View {
     
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                Color.black.ignoresSafeArea()
-                
-                VStack(spacing: 0) {
-                    
-                    
-                    
+            ScrollView {
+                FishGameScreenLayout(viewportHeight: geo.size.height) {
                     VStack(spacing: 8) {
+                        HStack {
+                            Button {
+                                sensorManager.markScreenInteractionInApp()
+                                dismiss()
+                            } label: {
+                                Text(t(.close))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 44)
+                                    .background(Color(red: 0, green: 0.45, blue: 0.95),
+                                                in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            .accessibilityIdentifier("fish_close")
+                            Spacer(minLength: 0)
+                        }
                         Text(isGameOver ? t(.glassGameOver) : t(.glassGameRunning))
-                            .font(.system(size: 30, weight: .semibold))
-                            .foregroundColor(isGameOver ? Color.red.opacity(0.9) : Color.white.opacity(0.90))
+                            .font((geo.size.height < 670 ? Font.title2 : .title).weight(.semibold))
+                            .foregroundColor(isGameOver ? Color.red.opacity(0.9) : Color.white.opacity(0.9))
                             .multilineTextAlignment(.center)
-                            .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
-                        
                         if !isGameOver {
                             Text("\(t(.glassGameSpilled)) \(String(format: "%.1f%%", totalSpilledRawPercent))")
-                                .font(.system(size: 16, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Color.white.opacity(0.90))
-                            
+                                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                                .foregroundColor(.white.opacity(0.9))
                             Text("\(t(.glassGameBonus)) \(String(format: "%.1f%%", refillBonusPercent))")
-                                .font(.system(size: 16, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Color.green.opacity(0.90))
+                                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                                .foregroundColor(.green.opacity(0.9))
                         }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 18)
-                            .fill(Color.black.opacity(0.45))
-                    )
-                    .frame(maxWidth: .infinity, alignment: .center)
+                    .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
-                    .padding(.top, -4)
-                    
-                                    
-                    Spacer()
-                    
-                    WaterGlassView(
-                        roll: waterGame.waterTiltRoll,
-                        pitch: waterGame.waterTiltPitch,
-                        energy: waterGame.waterWaveEnergy,
-                        spillSeverity: waterGame.waterSpillSeverity,
-                        isGameOver: $isGameOver,
-                        
-                        deviceId: sensorManager.deviceId,
-                        driverId: sensorManager.driverId,
-                        sessionId: sensorManager.sessionId
-                    )
-                    
-                    
-                    .frame(width: 300, height: 560)
-                    .onPreferenceChange(SpillStatsPreferenceKey.self) { stats in
-                        totalSpilledRawPercent = stats.totalSpilledRawPercent
-                        refillBonusPercent = stats.refillBonusPercent
+
+                    GeometryReader { field in
+                        let scale = min(1, max(0.01, min(field.size.width / 300, field.size.height / 560)))
+                        // Keep the original physics coordinate system. Only presentation scales.
+                        WaterGlassView(
+                            roll: waterGame.waterTiltRoll,
+                            pitch: waterGame.waterTiltPitch,
+                            energy: waterGame.waterWaveEnergy,
+                            spillSeverity: waterGame.waterSpillSeverity,
+                            isGameOver: $isGameOver,
+                            deviceId: sensorManager.deviceId,
+                            driverId: sensorManager.driverId,
+                            sessionId: sensorManager.sessionId
+                        )
+                        .frame(width: 300, height: 560)
+                        .scaleEffect(scale)
+                        .frame(width: field.size.width, height: field.size.height)
+                        .accessibilityIdentifier("fish_field")
+                        .onPreferenceChange(SpillStatsPreferenceKey.self) { stats in
+                            totalSpilledRawPercent = stats.totalSpilledRawPercent
+                            refillBonusPercent = stats.refillBonusPercent
+                        }
                     }
-                    
-                    
-                    Spacer()
-                    
                     Text(t(.glassGameHint))
                         .font(.footnote)
                         .foregroundColor(.white.opacity(0.75))
                         .multilineTextAlignment(.center)
-                        .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 24)
+                        .accessibilityIdentifier("fish_hint")
                 }
+                .frame(maxWidth: .infinity)
             }
-            .overlay(alignment: .topLeading) {
-                Button {
-                    sensorManager.markScreenInteractionInApp()
-                    dismiss()
-                } label: {
-                    Text(t(.close))
-                        .font(.system(size: 16, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.35))
-                        .foregroundColor(.white)
-                        .cornerRadius(10)
-                        .background(Color(red: 0.00, green: 0.45, blue: 0.95).opacity(0.9))
-                }
-                // выше: уменьшаем добавочный отступ (было +8)
-                .padding(.top, geo.safeAreaInsets.top + 2)
-                .padding(.leading, 12)
-                
-                .offset(y: -49)
-                .zIndex(1000)
-            }
-
+            .background(Color.black.ignoresSafeArea())
         }
         .onAppear { sensorManager.startWaterVisualization() }
         .onDisappear { sensorManager.stopWaterVisualization() }
@@ -132,6 +109,44 @@ struct WaterGlassFullScreenView: View {
             } else {
                 sensorManager.stopWaterVisualization()
             }
+        }
+    }
+}
+
+// Measure real text heights, then fit the glass in the remaining safe-area space.
+// On very short screens or accessibility sizes, the screen scrolls instead of
+// clipping controls. The WaterGlassView always has its original 300x560 frame.
+struct FishGameScreenLayout: Layout {
+    let viewportHeight: CGFloat
+    static let minimumFieldHeight: CGFloat = 140
+    static let spacing: CGFloat = 8
+
+    static func fieldHeight(viewport: CGFloat, header: CGFloat, footer: CGFloat) -> CGFloat {
+        max(minimumFieldHeight, min(560, viewport - header - footer - 2 * spacing - 8))
+    }
+
+    private func measurements(width: CGFloat, subviews: Subviews) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
+        let header = subviews[0].sizeThatFits(.init(width: width, height: nil)).height
+        let footer = subviews[2].sizeThatFits(.init(width: width, height: nil)).height
+        let field = Self.fieldHeight(viewport: viewportHeight, header: header, footer: footer)
+        return (header, field, footer, max(viewportHeight, header + field + footer + 2 * Self.spacing + 8))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 375
+        guard subviews.count == 3 else { return .zero }
+        return CGSize(width: width, height: measurements(width: width, subviews: subviews).3)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let (header, field, footer, _) = measurements(width: bounds.width, subviews: subviews)
+        let gap = max(Self.spacing, (bounds.height - header - field - footer - 8) / 2)
+        var y = bounds.minY + 4
+        for (index, height) in [header, field, footer].enumerated() {
+            subviews[index].place(at: CGPoint(x: bounds.midX, y: y), anchor: .top,
+                                  proposal: .init(width: bounds.width, height: height))
+            y += height + gap
         }
     }
 }

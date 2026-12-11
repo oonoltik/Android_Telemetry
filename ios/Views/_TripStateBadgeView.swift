@@ -21,8 +21,8 @@ struct _TripStateBadgeView: View {
 
             Text(isTripActive ? activeText : idleText)
                 .font(.headline)
-
-            Spacer()
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 4)
         .cardStyle()

@@ -2,6 +2,12 @@ import XCTest
 @testable import TelemetryApp
 @MainActor
 final class TripEndReasonTests: XCTestCase {
+    func testFishFieldFitsAvailableSpaceAndKeepsMinimumForScrolling() {
+        XCTAssertEqual(FishGameScreenLayout.fieldHeight(viewport: 647, header: 140, footer: 40), 443)
+        XCTAssertEqual(FishGameScreenLayout.fieldHeight(viewport: 950, header: 140, footer: 40), 560)
+        XCTAssertEqual(FishGameScreenLayout.fieldHeight(viewport: 320, header: 260, footer: 110), 140)
+    }
+
     func testOnlyExplicitVideoStopCanFinishImplicitTrip() {
         XCTAssertTrue(DashcamStopTrigger.userButton.finishesTrip(ownership: .videoImplicit))
         XCTAssertFalse(DashcamStopTrigger.userButton.finishesTrip(ownership: .manual))

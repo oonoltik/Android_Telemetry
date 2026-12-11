@@ -9,6 +9,7 @@ import UIKit
 struct ContentView: View {
 
     @EnvironmentObject var sensorManager: SensorManager
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     
     @EnvironmentObject private var dayMonitoring: DayMonitoringManager
     @EnvironmentObject var languageManager: LanguageManager
@@ -338,8 +339,10 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
+            GeometryReader { viewport in
+            let compact = viewport.size.height < 670 && !dynamicTypeSize.isAccessibilitySize
             ScrollView {
-                VStack(spacing: 16) {
+                VStack(spacing: compact ? 10 : 16) {
                     
                     
                     // Public Alpha additive fields
@@ -391,8 +394,9 @@ struct ContentView: View {
                             showingTripsArchiveFromDots = true
                         },
                         colorForTripBadge: colorForTripBadge,
-                       
+                        compact: compact
                     )
+                    .padding(.horizontal)
                     
                     // Public Alpha additive fields
                     _TripStateBadgeView(
@@ -402,6 +406,7 @@ struct ContentView: View {
                         idleColor: trackingMode == .dayMonitoring
                             ? (monitoringBadgeKey == .monitoringWaitingForTrip ? .green : .orange) : .gray
                     )
+                    .padding(.horizontal)
                     
                     if FeatureFlags.isDeveloperBuild {
                         HStack {
@@ -621,10 +626,14 @@ struct ContentView: View {
                             onStop: {
                                 sensorManager.markScreenInteractionInApp()
                                 handleStopPressed()
-                            }
+                            },
+                            compact: compact
                         )
+                        .padding(.horizontal)
 
-                        HStack(spacing: 12) {
+                        let archiveLayout = dynamicTypeSize.isAccessibilitySize
+                            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+                        archiveLayout {
                             NavigationLink {
                                 TripsArchiveView()
                                     .onAppear {
@@ -633,7 +642,7 @@ struct ContentView: View {
                             } label: {
                                 Text(t(.tripHistory))
                                     .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
+                                    .padding(.vertical, compact ? 4 : 10)
                             }
                             .buttonStyle(.bordered)
                             .accessibilityIdentifier("trip_archive")
@@ -649,7 +658,7 @@ struct ContentView: View {
                             } label: {
                                 Text(t(.videoArchiveTitle))
                                     .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
+                                    .padding(.vertical, compact ? 4 : 10)
                             }
                             .buttonStyle(.bordered)
                             .accessibilityIdentifier("video_archive")
@@ -686,7 +695,7 @@ struct ContentView: View {
                         } label: {
                             Text(t(.dashcam))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
+                                .padding(.vertical, compact ? 4 : 10)
                         }
                         .buttonStyle(.bordered)
                         .padding(.horizontal)
@@ -794,7 +803,9 @@ struct ContentView: View {
                                             .foregroundColor(.secondary)
                                     }
                                 } else {
-                                    HStack(spacing: 12) {
+                                    let videoControlLayout = dynamicTypeSize.isAccessibilitySize
+                                        ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+                                    videoControlLayout {
                                         Button {
                                             if isPreviewContainerVisible {
                                                 dashcamManager.hidePreview()
@@ -807,7 +818,7 @@ struct ContentView: View {
                                                 systemImage: isPreviewContainerVisible ? "eye.slash" : "eye"
                                             )
                                             .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 10)
+                                            .padding(.vertical, compact ? 4 : 10)
                                         }
                                         .buttonStyle(.bordered)
 
@@ -824,7 +835,7 @@ struct ContentView: View {
                                         } label: {
                                             Label(t(.stopVideo), systemImage: "stop.fill")
                                                 .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 10)
+                                                .padding(.vertical, compact ? 4 : 10)
                                         }
                                         .buttonStyle(.borderedProminent)
                                     }
@@ -916,7 +927,7 @@ struct ContentView: View {
                     } label: {
                         Label(t(.saveFishGame), systemImage: "water.waves")
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, compact ? 4 : 10)
                     }
                     .buttonStyle(.bordered)
                     .padding(.horizontal)
@@ -1244,6 +1255,7 @@ struct ContentView: View {
                                         .environmentObject(sensorManager.waterGameManager)
                                 }
                 
+            }
             }
         }
 //        .simultaneousGesture(

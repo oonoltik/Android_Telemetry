@@ -24,15 +24,18 @@ struct _DriverScoreCardView: View {
     let recentTripColors: [String]
     let onTripsTap: () -> Void
     let colorForTripBadge: (String) -> Color
+    var compact = false
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: compact ? 4 : 6) {
             Text(title)
-                .font(.title2)
+                .font(compact ? .headline : .title2)
                 .fontWeight(.bold)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
 
             Text(scoreText)
-                .font(.system(size: 42, weight: .bold, design: .rounded))
+                .font(.system(size: compact ? 34 : 42, weight: .bold, design: .rounded))
                 .foregroundColor(.accentColor)
                 .monospacedDigit()
 
@@ -121,7 +124,7 @@ struct _DriverScoreCardView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.top)
+        .padding(.top, compact ? 0 : 16)
         .cardStyle()
     }
 }

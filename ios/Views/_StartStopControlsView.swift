@@ -14,13 +14,17 @@ struct _StartStopControlsView: View {
     let canStop: Bool
     let onStart: () -> Void
     let onStop: () -> Void
+    var compact = false
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(spacing: 12) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+        layout {
             Button(action: onStart) {
                 Text(startTitle)
-                    .frame(maxWidth: .infinity)
-                    .padding()
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .padding(.vertical, compact ? 0 : 6)
             }
             .buttonStyle(.borderedProminent)
             .disabled(!canStart)
@@ -28,8 +32,8 @@ struct _StartStopControlsView: View {
 
             Button(action: onStop) {
                 Text(stopTitle)
-                    .frame(maxWidth: .infinity)
-                    .padding()
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .padding(.vertical, compact ? 0 : 6)
             }
             .buttonStyle(.bordered)
             .disabled(!canStop)

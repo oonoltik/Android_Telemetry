@@ -3,6 +3,7 @@ import AVKit
 
 struct VideoArchiveView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     
     @EnvironmentObject var languageManager: LanguageManager
 
@@ -90,53 +91,36 @@ struct VideoArchiveView: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
-                headerView
-                infoBlock
-
-                if isInteractionLocked {
-                    Text(t(.videoArchiveLockedMessage))
-                        .font(.footnote)
-                        .foregroundColor(.orange)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                }
-
-                if let errorText = viewModel.errorText, !errorText.isEmpty {
-                    Text(errorText)
-                        .font(.footnote)
-                        .foregroundColor(.red)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                }
-
-                if viewModel.items.isEmpty {
-                    emptyStateView
-                } else {
+                if dynamicTypeSize.isAccessibilitySize {
                     List {
-                        summarySection
-
-                        filterBar
-
-                        if !visibleCrashItems.isEmpty {
-                            Section(t(.crashRecordsSection)) {
-                                ForEach(visibleCrashItems) { item in
-                                    archiveRow(item)
-                                }
-                            }
+                        headerView
+                        infoBlock
+                        archiveNotices
+                        if viewModel.items.isEmpty {
+                            emptyStateView
+                                .padding(.vertical, 12)
+                        } else {
+                            archiveSections
                         }
-                        
-                        if !visibleNormalItems.isEmpty {
-                            Section(t(.videoArchiveTitle)) {
-                                ForEach(visibleNormalItems) { item in
-                                    archiveRow(item)
-                                }
-                            }
-                        }
+                        footerBar
                     }
                     .listStyle(.insetGrouped)
+                } else {
+                    headerView
+                    infoBlock
+                    archiveNotices
+                    if viewModel.items.isEmpty {
+                        ScrollView {
+                            emptyStateView
+                                .padding(.vertical, 24)
+                                .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        List { archiveSections }
+                            .listStyle(.insetGrouped)
+                    }
+                    footerBar
                 }
-
-                footerBar
             }
             .navigationTitle(t(.videoArchiveTitle))
             .navigationBarTitleDisplayMode(.inline)
@@ -270,6 +254,41 @@ struct VideoArchiveView: View {
         .background(Color(.systemBackground))
     }
     
+    @ViewBuilder
+    private var archiveNotices: some View {
+                if isInteractionLocked {
+                    Text(t(.videoArchiveLockedMessage))
+                        .font(.footnote)
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                }
+
+                if let errorText = viewModel.errorText, !errorText.isEmpty {
+                    Text(errorText)
+                        .font(.footnote)
+                        .foregroundColor(.red)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                }
+    }
+
+    @ViewBuilder
+    private var archiveSections: some View {
+        summarySection
+        filterBar
+        if !visibleCrashItems.isEmpty {
+            Section(t(.crashRecordsSection)) {
+                ForEach(visibleCrashItems) { item in archiveRow(item) }
+            }
+        }
+        if !visibleNormalItems.isEmpty {
+            Section(t(.videoArchiveTitle)) {
+                ForEach(visibleNormalItems) { item in archiveRow(item) }
+            }
+        }
+    }
+
     private var infoBlock: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label(t(.recordsSavedInTwoMinuteFragments), systemImage: "info.circle")
@@ -358,7 +377,9 @@ struct VideoArchiveView: View {
     
     private var filterBar: some View {
         Section {
-            HStack(spacing: 8) {
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+            layout {
                 Button {
                     selectedFilter = .all
                 } label: {
@@ -520,7 +541,7 @@ struct VideoArchiveView: View {
         VStack(spacing: 10) {
             Divider()
 
-            HStack(spacing: 12) {
+            VStack(spacing: 8) {
                 Button {
                     if isInteractionLocked {
                         showRecordingLockAlert = true
@@ -539,6 +560,9 @@ struct VideoArchiveView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(!hasSelection || isSavingToLibrary)
 
+                let deleteLayout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+                deleteLayout {
                 Button {
                     if isInteractionLocked {
                         showRecordingLockAlert = true
@@ -564,6 +588,7 @@ struct VideoArchiveView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(!hasCrashSelection || isSavingToLibrary)
+                }
             }
 
             if hasSelection {
@@ -573,7 +598,7 @@ struct VideoArchiveView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(16)
+        .padding(12)
         .background(Color(.systemBackground))
     }
 
