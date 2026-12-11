@@ -349,6 +349,7 @@ enum LocalizationKey: String {
     case deleteCrash
     case archiveFooterHint
     case videoRecordingInProgress
+    case videoPausedResume
     case videoSavingInProgress
     case hideCamera
     case showCamera

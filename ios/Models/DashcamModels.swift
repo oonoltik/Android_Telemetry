@@ -38,6 +38,16 @@ enum DashcamTripOwnership: String, Codable {
     case videoImplicit
 }
 
+struct DashcamResumeRequest: Equatable {
+    let tripSessionID: String
+    let previewWasVisible: Bool
+    let ownership: DashcamTripOwnership
+
+    func canResume(activeTripID: String?, isForeground: Bool) -> Bool {
+        isForeground && activeTripID == tripSessionID
+    }
+}
+
 enum DashcamStartTrigger: String, Codable {
     case userButton
     case resumeAfterInterruption

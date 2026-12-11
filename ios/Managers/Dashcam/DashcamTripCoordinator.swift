@@ -33,6 +33,11 @@ final class DashcamTripCoordinator: ObservableObject {
         detachVideoFromTrip()
     }
 
+    func restoreResumeOwnership(_ request: DashcamResumeRequest) {
+        guard sensorManager.isCollectingNow, sensorManager.currentTripSessionId() == request.tripSessionID else { return }
+        tripOwnership = request.ownership
+    }
+
     func detachVideoFromTrip() {
         tripOwnership = sensorManager.isCollectingNow ? .manual : .none
     }

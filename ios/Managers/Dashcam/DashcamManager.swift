@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import AVKit
 import UIKit
 import Combine
 import CoreLocation
@@ -56,6 +57,87 @@ final class DashcamManager: NSObject, ObservableObject {
     @Published private(set) var stopProgressValue: Double = 0
     
     @Published private(set) var previewState: DashcamPreviewState = .hidden
+    @Published private(set) var actualRecording = false
+    @Published private(set) var actualDms = false
+    @Published private(set) var pendingVideoResume: DashcamResumeRequest?
+    private var resumeTask: Task<Void, Never>?
+    private var captureEpoch = UUID()
+    private var multitaskingCameraEnabled = false
+
+    private var supportsActiveMultitaskingCamera: Bool {
+        if #available(iOS 16.0, *) {
+            return multitaskingCameraEnabled && captureSession.isMultitaskingCameraAccessSupported
+                && captureSession.isMultitaskingCameraAccessEnabled
+        }
+        return false
+    }
+
+    private var allowsCurrentCapture: Bool {
+        UIApplication.shared.applicationState == .active ||
+            (supportsActiveMultitaskingCamera && !sessionInterrupted)
+    }
+
+    private func reportCameraCapability(stage: String) {
+        if #available(iOS 16.0, *) {
+            Self.__dbg("[CAMERA_CAPABILITY] stage=\(stage) multitaskingSupported=\(captureSession.isMultitaskingCameraAccessSupported) enabled=\(captureSession.isMultitaskingCameraAccessEnabled) pipSupported=\(AVPictureInPictureController.isPictureInPictureSupported())")
+        }
+    }
+
+    private func endDms() {
+        actualDms = false
+        driverMonitoring.endMonitoring()
+    }
+
+    private func rememberVideoResume() {
+        guard pendingVideoResume == nil, sensorManager.isCollectingNow,
+              let tripID = tripCoordinator.currentTripSessionId() else { return }
+        pendingVideoResume = DashcamResumeRequest(tripSessionID: tripID,
+            previewWasVisible: previewState == .visible, ownership: tripCoordinator.currentTripOwnership())
+    }
+
+    func cancelPendingVideoResume() {
+        pendingVideoResume = nil
+        resumeTask?.cancel()
+        resumeTask = nil
+    }
+
+    private func resumeVideoIfNeeded() {
+        guard state == .idle, resumeTask == nil, let request = pendingVideoResume else { return }
+        guard request.canResume(activeTripID: sensorManager.isCollectingNow ? tripCoordinator.currentTripSessionId() : nil,
+                                isForeground: UIApplication.shared.applicationState == .active) else {
+            if !sensorManager.isCollectingNow || tripCoordinator.currentTripSessionId() != request.tripSessionID {
+                pendingVideoResume = nil
+            }
+            return
+        }
+        pendingVideoResume = nil
+        resumeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.resumeTask = nil }
+            guard !Task.isCancelled,
+                  request.canResume(activeTripID: self.sensorManager.isCollectingNow ? self.tripCoordinator.currentTripSessionId() : nil,
+                                    isForeground: UIApplication.shared.applicationState == .active) else { return }
+            do {
+                try await self.startVideoMode(trigger: .resumeAfterInterruption, resume: request)
+                if request.previewWasVisible { self.showPreview() }
+            } catch {
+                Self.__dbg("[DASHCAM][RESUME] foreground restart failed")
+            }
+        }
+    }
+
+    // Always enqueue shutdown, even if an interrupted session reports false.
+    private func stopCaptureHardware() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            sessionQueue.async {
+                self.driverFrameOutput.setSampleBufferDelegate(nil, queue: nil)
+                self.captureSession.stopRunning()
+                // Drain callbacks from this capture before any new delegate is attached.
+                self.driverFrameQueue.sync {}
+                continuation.resume()
+            }
+        }
+    }
     @Published private(set) var cameraMode: DashcamCameraMode = .rear
     
     @Published private(set) var driverEyeOpenScore: CGFloat = 0
@@ -177,6 +259,7 @@ final class DashcamManager: NSObject, ObservableObject {
         sensorManager.suppressAutoFinishWhileDashcamActive = false
         registerCaptureObservers()
         bindDriverMonitoring()
+        reportCameraCapability(stage: "init")
     }
 
     deinit {
@@ -360,7 +443,7 @@ final class DashcamManager: NSObject, ObservableObject {
             if let fallbackMessage {
                 lastError = .unknown(fallbackMessage)
             }
-            forceResetAfterInterruptedStop()
+            await forceResetAfterInterruptedStop()
         }
     }
 
@@ -415,8 +498,12 @@ final class DashcamManager: NSObject, ObservableObject {
         backgroundTaskId = .invalid
     }
 
-    private func forceResetAfterInterruptedStop() {
+    private func forceResetAfterInterruptedStop() async {
         guard !isFinalizingStop else { return }
+        state = .stopping
+        captureEpoch = UUID()
+        endDms()
+        actualRecording = false
         videoUsage("video_error", kind: "interrupted_reset", result: "error")
         finishVideoUsage(reason: "capture_interrupted")
         stopStopProgressUI()
@@ -433,11 +520,7 @@ final class DashcamManager: NSObject, ObservableObject {
 
         UIApplication.shared.isIdleTimerDisabled = false
 
-        if captureSession.isRunning {
-            sessionQueue.async {
-                self.captureSession.stopRunning()
-            }
-        }
+        await stopCaptureHardware()
 
         if let sessionID = activeVideoSessionId {
             let endedAt = Date()
@@ -469,6 +552,7 @@ final class DashcamManager: NSObject, ObservableObject {
         quotaStopErrorMessage = nil
 
         endBackgroundTaskIfNeeded()
+        resumeVideoIfNeeded()
         Self.__dbg("[DASHCAM][STOP] forceResetAfterInterruptedStop complete lastStoppedVideoSessionId=\(lastStoppedVideoSessionId ?? "nil")")
     }
     
@@ -487,6 +571,7 @@ final class DashcamManager: NSObject, ObservableObject {
             return
         }
 
+        let resumeEpoch = captureEpoch
         guard let resumeSessionID = activeVideoSessionId else {
             print("[DashcamCapture] resume skipped: no activeVideoSessionId")
             return
@@ -497,8 +582,14 @@ final class DashcamManager: NSObject, ObservableObject {
             return
         }
 
-        if movieOutput.isRecording {
-            print("[DashcamCapture] resume skipped: movieOutput already recording")
+        if movieOutput.isRecording && !captureSession.isInterrupted {
+            print("[DashcamCapture] movieOutput still recording")
+            sessionInterrupted = false
+            actualRecording = true
+            if cameraMode == .front, let video = activeVideoSessionId {
+                driverMonitoring.beginMonitoring(video: video, trip: tripCoordinator.currentTripSessionId())
+                actualDms = true
+            }
             state = .recording
             return
         }
@@ -513,7 +604,7 @@ final class DashcamManager: NSObject, ObservableObject {
                 }
             }
 
-            guard activeVideoSessionId == resumeSessionID,
+            guard captureEpoch == resumeEpoch, activeVideoSessionId == resumeSessionID,
                   state == .recording || state == .preparing,
                   UIApplication.shared.applicationState == .active else { return }
             currentSegmentId = nil
@@ -522,6 +613,8 @@ final class DashcamManager: NSObject, ObservableObject {
             isSegmentFinishing = false
             lastSegmentFinishRequestedAt = nil
 
+            guard !captureSession.isInterrupted else { return }
+            sessionInterrupted = false
             try startNextSegment()
             state = .recording
 
@@ -540,6 +633,8 @@ final class DashcamManager: NSObject, ObservableObject {
             videoUsage("video_interrupted", kind: "capture_interruption")
         }
         sessionInterrupted = true
+        actualRecording = false
+        endDms()
 
         let reasonValue = notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber
         let reason = reasonValue.flatMap { AVCaptureSession.InterruptionReason(rawValue: $0.intValue) }
@@ -547,6 +642,14 @@ final class DashcamManager: NSObject, ObservableObject {
         print("[DashcamCapture] interrupted reason=\(String(describing: reason))")
         Self.__dbg("[DashcamCapture] interrupted reason=\(String(describing: reason))")
 
+        if (state == .recording || state == .preparing) &&
+            (UIApplication.shared.applicationState == .background || reason == .videoDeviceNotAvailableInBackground) {
+            rememberVideoResume()
+            Task { @MainActor in
+                await self.stopVideoMode(trigger: .appBackground)
+            }
+            return
+        }
         shouldResumeAfterInterruption = (state == .recording || state == .preparing)
 
         pendingInterruptionResumeTask?.cancel()
@@ -623,9 +726,13 @@ final class DashcamManager: NSObject, ObservableObject {
         lastRuntimeRecoveryAttemptAt = now
         pendingRuntimeRecoveryTask?.cancel()
 
+        let recoveryEpoch = captureEpoch
         pendingRuntimeRecoveryTask = Task { @MainActor in
-            guard self.state == .recording || self.state == .preparing else { return }
+            guard self.captureEpoch == recoveryEpoch,
+                  self.state == .recording || self.state == .preparing else { return }
 
+            self.actualRecording = false
+            self.endDms()
             print("[DashcamCapture] attempting soft recovery")
             Self.__dbg("[DashcamCapture] attempting soft recovery")
 
@@ -648,7 +755,8 @@ final class DashcamManager: NSObject, ObservableObject {
                     }
                 }
 
-                guard self.state == .recording || self.state == .preparing else { return }
+                guard self.captureEpoch == recoveryEpoch,
+                      self.state == .recording || self.state == .preparing else { return }
                 guard UIApplication.shared.applicationState == .active else {
                     print("[DashcamCapture] app not active, skipping immediate segment restart after recovery")
                     return
@@ -691,7 +799,8 @@ final class DashcamManager: NSObject, ObservableObject {
         analyticsStartedVideo = nil
         analyticsStartedUptime = nil
         analyticsStartedConsent = nil
-        driverMonitoring.usage.end()
+        endDms()
+        actualRecording = false
         previewSurfaceChanged(visible: false, videoID: previewUsageVideo)
     }
 
@@ -709,8 +818,15 @@ final class DashcamManager: NSObject, ObservableObject {
         }
     }
 
-    func startVideoMode(trigger: DashcamStartTrigger) async throws {
-        guard state == .idle else { return }
+    func startVideoMode(trigger: DashcamStartTrigger, resume: DashcamResumeRequest? = nil) async throws {
+        guard state == .idle, UIApplication.shared.applicationState == .active else { return }
+        if trigger == .userButton { cancelPendingVideoResume() }
+        captureEpoch = UUID()
+        let startEpoch = captureEpoch
+        sessionInterrupted = false
+        shouldResumeAfterInterruption = false
+        actualRecording = false
+        actualDms = false
         analyticsSegmentIndex = 0
         analyticsStartedVideo = nil
         analyticsStartedUptime = nil
@@ -734,6 +850,8 @@ final class DashcamManager: NSObject, ObservableObject {
             print("[DASHCAM][START] ensure quota")
             Self.__dbg("[DASHCAM][START] ensure quota")
             try await quotaManager.ensureCanStartRecording()
+            guard captureEpoch == startEpoch, state == .preparing,
+                  UIApplication.shared.applicationState == .active else { throw DashcamError.interrupted }
 
             print("[DASHCAM][START] validate camera mode=\(cameraMode.rawValue)")
             Self.__dbg("[DASHCAM][START] validate camera mode=\(cameraMode.rawValue)")
@@ -741,7 +859,23 @@ final class DashcamManager: NSObject, ObservableObject {
 
             print("[DASHCAM][START] ensure trip for video start")
             Self.__dbg("[DASHCAM][START] ensure trip for video start")
-            let ownership = try await tripCoordinator.ensureTripForVideoStart()
+            if let resume {
+                guard !Task.isCancelled,
+                      resume.canResume(activeTripID: sensorManager.isCollectingNow ? tripCoordinator.currentTripSessionId() : nil,
+                                       isForeground: UIApplication.shared.applicationState == .active) else {
+                    throw DashcamError.interrupted
+                }
+            }
+            var ownership = try await tripCoordinator.ensureTripForVideoStart()
+            guard captureEpoch == startEpoch, state == .preparing,
+                  UIApplication.shared.applicationState == .active else { throw DashcamError.interrupted }
+            if let resume {
+                guard resume.canResume(activeTripID: tripCoordinator.currentTripSessionId(), isForeground: true) else {
+                    throw DashcamError.interrupted
+                }
+                tripCoordinator.restoreResumeOwnership(resume)
+                ownership = tripCoordinator.currentTripOwnership()
+            }
 
             print("[DASHCAM][START] configure capture session")
             Self.__dbg("[DASHCAM][START] configure capture session")
@@ -764,6 +898,8 @@ final class DashcamManager: NSObject, ObservableObject {
             print("[DASHCAM][START] start captureSession running")
             Self.__dbg("[DASHCAM][START] start captureSession running")
             try await startCaptureSessionWithTimeout()
+            guard captureEpoch == startEpoch, state == .preparing,
+                  UIApplication.shared.applicationState == .active else { throw DashcamError.interrupted }
 
             print("[DASHCAM][START] configure audio session after capture start")
             Self.__dbg("[DASHCAM][START] configure audio session after capture start")
@@ -823,8 +959,22 @@ final class DashcamManager: NSObject, ObservableObject {
                 }
                         }
         } catch {
+            guard captureEpoch == startEpoch, state == .preparing || state == .recording else { throw error }
             videoUsage("video_start_failed", kind: "startup", result: "error")
-            driverMonitoring.usage.end()
+            captureEpoch = UUID()
+            endDms()
+            actualRecording = false
+            state = .stopping
+            await stopCaptureHardware()
+            tripCoordinator.detachVideoFromTrip()
+            if let sessionID = activeVideoSessionId {
+                try? archiveStore.finishVideoSession(id: sessionID, endedAt: Date(),
+                    finalLinkedTripSessionId: tripCoordinator.currentTripSessionId(), stopReason: .fatalError)
+            }
+            activeVideoSessionId = nil
+            currentSegmentURL = nil
+            currentSegmentId = nil
+            currentSegmentStartedAt = nil
             print("[DASHCAM][START] FAILED error=\(error)")
             Self.__dbg("[DASHCAM][START] FAILED error=\(error)")
             lastError = (error as? DashcamError) ?? .unknown(String(format: LocalizationCatalog.text(.dashcamBeginRecordingFailedFormat), error.localizedDescription))
@@ -906,7 +1056,11 @@ final class DashcamManager: NSObject, ObservableObject {
     }
 
     func stopVideoMode(trigger: DashcamStopTrigger) async {
+        if trigger == .userButton { cancelPendingVideoResume() }
         guard state == .recording || state == .preparing else { return }
+        captureEpoch = UUID()
+        endDms()
+        actualRecording = false
         if trigger == .userButton {
             videoUsage("video_stop_requested", kind: trigger.rawValue)
         }
@@ -928,9 +1082,6 @@ final class DashcamManager: NSObject, ObservableObject {
         }
 
         await finalizeStoppedSession(trigger: trigger)
-        
-        hidePreview()
-        driverMonitoring.reset()
     }
 
     func prepareManualTripStartDuringVideo() async {
@@ -953,15 +1104,16 @@ final class DashcamManager: NSObject, ObservableObject {
     }
 
     func applicationWillResignActive() {
-        hidePreview()
-
         guard state == .recording || state == .preparing else { return }
-
-        Self.__dbg("[DASHCAM][APP] applicationWillResignActive state=\(state)")
+        if state == .recording, actualRecording, supportsActiveMultitaskingCamera,
+           !sessionInterrupted, movieOutput.isRecording {
+            Self.__dbg("[CAMERA_CAPABILITY] continuing authorized multitasking capture")
+            return
+        }
+        rememberVideoResume()
+        hidePreview()
         beginBackgroundTaskIfNeeded()
         backgroundStopStartedAt = Date()
-        // This hook is called only for scenePhase.background. iOS does not
-        // guarantee camera capture in the background. Close video cleanly.
         Task { @MainActor in
             await self.stopVideoMode(trigger: .appBackground)
         }
@@ -970,32 +1122,29 @@ final class DashcamManager: NSObject, ObservableObject {
     func applicationDidBecomeActive() {
         Self.__dbg("[DASHCAM][APP] applicationDidBecomeActive state=\(state) movieOutput.isRecording=\(movieOutput.isRecording)")
         backgroundStopStartedAt = nil
-
-        if state == .stopping {
+        if state == .idle {
+            resumeVideoIfNeeded()
             return
         }
-
-        if state == .recording && !movieOutput.isRecording {
+        if state == .stopping { return }
+        if state == .recording && !movieOutput.isRecording && !isSegmentFinishing {
+            rememberVideoResume()
             lastError = .unknown(LocalizationCatalog.text(.dashcamRecordingStoppedInBackground))
             Task { @MainActor in
                 await self.stopVideoMode(trigger: .captureInterrupted)
             }
             return
         }
-
-        if state == .preparing && !movieOutput.isRecording {
-            lastError = .unknown(LocalizationCatalog.text(.dashcamRecordingCouldNotContinueAfterForeground))
-            Task { @MainActor in
-                await self.stopVideoMode(trigger: .captureInterrupted)
-            }
-            return
-        }
-
-        if state == .recording && movieOutput.isRecording {
+        if state == .recording && movieOutput.isRecording && !captureSession.isInterrupted {
             sessionInterrupted = false
+            actualRecording = true
+            if cameraMode == .front, let video = activeVideoSessionId {
+                driverMonitoring.beginMonitoring(video: video, trip: tripCoordinator.currentTripSessionId())
+                actualDms = true
+            }
         }
     }
-    
+
     private func configureAudioSessionIfNeeded() throws {
         guard settingsStore.enableMicrophone else {
             print("[DASHCAM][AUDIO] microphone disabled -> skip audio session config")
@@ -1092,11 +1241,18 @@ final class DashcamManager: NSObject, ObservableObject {
         }
 
         captureSession.commitConfiguration()
+        multitaskingCameraEnabled = false
+        if #available(iOS 16.0, *), captureSession.isMultitaskingCameraAccessSupported {
+            captureSession.isMultitaskingCameraAccessEnabled = true
+            multitaskingCameraEnabled = captureSession.isMultitaskingCameraAccessEnabled
+        }
+        reportCameraCapability(stage: "configured")
     }
 
         
 
     private func startNextSegment() throws {
+        guard allowsCurrentCapture, !sessionInterrupted else { throw DashcamError.interrupted }
         if movieOutput.isRecording {
             print("[DASHCAM][SEGMENT] skip startNextSegment: already recording")
             Self.__dbg("[DASHCAM][SEGMENT] skip startNextSegment: already recording")
@@ -1207,7 +1363,11 @@ final class DashcamManager: NSObject, ObservableObject {
                 print("[DashcamWatchdog] segment finish stalled, stopping video with fatal error")
                 lastError = .unknown(LocalizationCatalog.text(.dashcamSegmentTimeout))
                 Task { @MainActor in
-                    await stopVideoMode(trigger: .fatalError)
+                    if state == .stopping {
+                        await finalizeStoppedSession(trigger: pendingStopTrigger ?? .fatalError)
+                    } else {
+                        await stopVideoMode(trigger: .fatalError)
+                    }
                 }
             }
         }
@@ -1224,6 +1384,7 @@ final class DashcamManager: NSObject, ObservableObject {
             self.timerText = String(format: "%02d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
             self.driverMonitoring.usage.updateTrip(self.sensorManager.isCollectingNow ? self.sensorManager.currentSessionId : nil)
             self.driverMonitoring.usage.flushIfDue()
+            self.driverMonitoring.silenceIfFramesMissing()
         }
 
         segmentCheckTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -1330,7 +1491,11 @@ final class DashcamManager: NSObject, ObservableObject {
         isFinalizingStop = true
         defer { isFinalizingStop = false }
         state = .stopping
+        captureEpoch = UUID()
         pendingStopTrigger = trigger
+        endDms()
+        actualRecording = false
+        hidePreview()
         stopTimers()
         // The recovery task may itself have initiated this finalization.
         // State .stopping prevents further recovery; cancel only after I/O.
@@ -1344,11 +1509,7 @@ final class DashcamManager: NSObject, ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         stopSegmentWatchdog()
 
-        if captureSession.isRunning {
-            sessionQueue.async {
-                self.captureSession.stopRunning()
-            }
-        }
+        await stopCaptureHardware()
 
         await crashCoordinator.processCrashClipsForStop(stopDate: stopDate)
         scheduleCrashUploadDrain(after: 0.5)
@@ -1418,6 +1579,7 @@ final class DashcamManager: NSObject, ObservableObject {
 
         Self.__dbg("[DASHCAM][STOP] finalizeStoppedSession complete trigger=\(trigger.rawValue) lastStoppedVideoSessionId=\(lastStoppedVideoSessionId ?? "nil")")
         endBackgroundTaskIfNeeded()
+        resumeVideoIfNeeded()
     }
 
     private func postFinalCameraLog(trigger: DashcamStopTrigger) async {
@@ -1506,6 +1668,7 @@ final class DashcamManager: NSObject, ObservableObject {
     
     func setCameraMode(_ mode: DashcamCameraMode) {
         guard state == .idle else { return }
+        cancelPendingVideoResume()
         let changed = cameraMode != mode
         cameraMode = mode
         videoUsage("camera_selected")
@@ -1547,14 +1710,23 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
     ) {
         let started = ProcessInfo.processInfo.systemUptime
         Task { @MainActor in
-            guard let ref = segmentUsageRefs[fileURL], currentSegmentURL == fileURL,
+            guard state == .recording || state == .preparing,
+                  allowsCurrentCapture, !sessionInterrupted,
+                  let ref = segmentUsageRefs[fileURL], currentSegmentURL == fileURL,
                   activeVideoSessionId == ref.video else { return }
+            actualRecording = true
+            if ref.camera == "driver" {
+                driverMonitoring.beginMonitoring(video: ref.video, trip: ref.trip)
+                actualDms = true
+            }
             if analyticsStartedVideo != ref.video {
                 analyticsStartedVideo = ref.video
                 analyticsStartedUptime = started
                 analyticsStartedConsent = UsageAnalytics.shared.consentEpoch
                 videoUsage("video_started", kind: "recording")
-                driverMonitoring.usage.begin(video: ref.video, trip: ref.trip, full: ref.camera == "driver")
+                if ref.camera != "driver" {
+                    driverMonitoring.usage.begin(video: ref.video, trip: ref.trip, full: false)
+                }
             }
             emitSegmentUsage("video_segment_started", ref: ref)
         }
@@ -1602,6 +1774,8 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
             var segmentURL = outputFileURL
 
             if let error {
+                actualRecording = false
+                endDms()
                 if let ref = usageRef { emitSegmentUsage("video_error", ref: ref, result: "capture_error") }
                 let fm = FileManager.default
                 let actualURL: URL? = {
@@ -1639,6 +1813,7 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
                     lastError = .unknown(String(format: LocalizationCatalog.text(.dashcamSystemInterruptedFormat), error.localizedDescription))
 
                     if state == .stopping || UIApplication.shared.applicationState == .background {
+                        if state != .stopping { rememberVideoResume() }
                         await finalizeStoppedSession(trigger: pendingStopTrigger ?? .appBackground)
                         return
                     }
@@ -1722,6 +1897,7 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
                 if let ref = usageRef { emitSegmentUsage("video_segment_finalized", ref: ref, result: "error") }
                 print("[Dashcam] recorded file missing after successful finish")
                 Self.__dbg("[Dashcam] recorded file missing after successful finish")
+                if state == .stopping { await finalizeStoppedSession(trigger: pendingStopTrigger ?? .captureInterrupted) }
                 return
             }
 
@@ -1805,12 +1981,16 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
             }
 
             guard state == .recording else { return }
-            if UIApplication.shared.applicationState == .background {
+            if UIApplication.shared.applicationState == .background && !allowsCurrentCapture {
+                rememberVideoResume()
                 await finalizeStoppedSession(trigger: .appBackground)
                 return
             }
-            guard UIApplication.shared.applicationState == .active, !sessionInterrupted else {
-                print("[Dashcam] app inactive or interrupted, no new segment")
+            guard allowsCurrentCapture, !sessionInterrupted else {
+                actualRecording = false
+                endDms()
+                rememberVideoResume()
+                await finalizeStoppedSession(trigger: .captureInterrupted)
                 return
             }
 

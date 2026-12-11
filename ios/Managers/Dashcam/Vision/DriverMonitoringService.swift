@@ -28,6 +28,44 @@ private enum HeadTurnDirection {
 }
 
 
+/// Independent of analytics consent: only the current recording authorizes analysis.
+final class DmsActivityGate {
+    private let lock = NSLock()
+    private var startedAt: TimeInterval?
+    private var lastFrameAt: TimeInterval?
+
+    func begin(at now: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        startedAt = now
+        lastFrameAt = nil
+    }
+
+    func end() {
+        lock.lock(); defer { lock.unlock() }
+        startedAt = nil
+        lastFrameAt = nil
+    }
+
+    func observe(frameAt: TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let startedAt, frameAt >= startedAt else { return false }
+        lastFrameAt = frameAt
+        return true
+    }
+
+    func accepts(frameAt: TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let startedAt else { return false }
+        return frameAt >= startedAt
+    }
+
+    func isFresh(at now: TimeInterval, maxAge: TimeInterval = 2) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard startedAt != nil, let lastFrameAt else { return false }
+        return now >= lastFrameAt && now - lastFrameAt <= maxAge
+    }
+}
+
 final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     @Published private(set) var eyeOpenScore: CGFloat = 0
@@ -42,7 +80,50 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     @MainActor private(set) lazy var usage = DmsUsageTracker()
     @MainActor private var analyticsUtterances: [ObjectIdentifier: DmsUsageTracker.AlertRef] = [:]
     @MainActor private var voiceGeneration = UUID()
+    private let activityGate = DmsActivityGate()
+    private let processingLock = NSLock()
     private let faceRequest = VNDetectFaceLandmarksRequest()
+    @MainActor private(set) var monitoringVideoID: String?
+    @MainActor private var activeUtteranceID: ObjectIdentifier?
+
+    @MainActor
+    func beginMonitoring(video: String, trip: String?) {
+        guard monitoringVideoID != video else { return }
+        reset()
+        monitoringVideoID = video
+        usage.begin(video: video, trip: trip, full: true)
+        activityGate.begin(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Synchronously revoke frame/voice authority before any async camera shutdown.
+    @MainActor
+    func endMonitoring() {
+        activityGate.end()
+        monitoringVideoID = nil
+        voiceGeneration = UUID()
+        stopVoice()
+        usage.end()
+    }
+
+    @MainActor
+    private func stopVoice() {
+        for entry in speechQueue { usage.alert(entry.analytics, result: "interrupted") }
+        speechQueue.removeAll()
+        for ref in analyticsUtterances.values { usage.alert(ref, result: "interrupted") }
+        analyticsUtterances.removeAll()
+        activeUtteranceID = nil
+        isSpeakingNow = false
+        lastSpokenReason = nil
+        speechSynthesizer.stopSpeaking(at: .immediate)
+    }
+
+    @MainActor
+    func silenceIfFramesMissing() {
+        guard monitoringVideoID != nil, !activityGate.isFresh(at: ProcessInfo.processInfo.systemUptime),
+              isSpeakingNow || speechSynthesizer.isSpeaking || !speechQueue.isEmpty else { return }
+        voiceGeneration = UUID()
+        stopVoice()
+    }
 
     private var smoothedEye: CGFloat = 0
     private var calibratedOpenEye: CGFloat?
@@ -210,6 +291,10 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     
     func processFrame(_ pixelBuffer: CVPixelBuffer) {
         let frameAt = ProcessInfo.processInfo.systemUptime
+        guard activityGate.observe(frameAt: frameAt) else { return }
+        processingLock.lock()
+        defer { processingLock.unlock() }
+        guard activityGate.accepts(frameAt: frameAt) else { return }
         let handler = VNImageRequestHandler(
             cvPixelBuffer: pixelBuffer,
             orientation: .leftMirrored
@@ -233,12 +318,15 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     
     @MainActor
     private func processSpeechQueue() {
-        guard !isSpeakingNow, !speechQueue.isEmpty else { return }
+        guard monitoringVideoID != nil,
+              activityGate.isFresh(at: ProcessInfo.processInfo.systemUptime),
+              !isSpeakingNow, !speechQueue.isEmpty else { return }
 
         isSpeakingNow = true
         let next = speechQueue.removeFirst()
 
         let utterance = AVSpeechUtterance(string: next.text)
+        activeUtteranceID = ObjectIdentifier(utterance)
         if let ref = next.analytics { analyticsUtterances[ObjectIdentifier(utterance)] = ref }
         utterance.voice = AVSpeechSynthesisVoice(language: currentSpeechVoiceCode)
 
@@ -249,14 +337,19 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                            didStart utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
-        DispatchQueue.main.async { self.usage.alert(self.analyticsUtterances[id], result: "playback_started") }
+        DispatchQueue.main.async {
+            guard self.monitoringVideoID != nil, self.activeUtteranceID == id else { return }
+            self.usage.alert(self.analyticsUtterances[id], result: "playback_started")
+        }
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                            didFinish utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
         DispatchQueue.main.async {
+            guard self.activeUtteranceID == id else { return }
             self.usage.alert(self.analyticsUtterances.removeValue(forKey: id), result: "playback_completed")
+            self.activeUtteranceID = nil
             self.isSpeakingNow = false
             self.processSpeechQueue()
         }
@@ -265,14 +358,22 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                            didCancel utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
-        DispatchQueue.main.async { self.usage.alert(self.analyticsUtterances.removeValue(forKey: id), result: "interrupted") }
+        DispatchQueue.main.async {
+            self.usage.alert(self.analyticsUtterances.removeValue(forKey: id), result: "interrupted")
+            guard self.activeUtteranceID == id else { return }
+            self.activeUtteranceID = nil
+            self.isSpeakingNow = false
+            self.processSpeechQueue()
+        }
     }
     
 
 
     @MainActor
     private func speakAlert(text: String, analytics: DmsUsageTracker.AlertRef?) {
-        guard text != lastSpokenReason else { return }
+        guard monitoringVideoID != nil,
+              activityGate.isFresh(at: ProcessInfo.processInfo.systemUptime),
+              text != lastSpokenReason else { return }
         lastSpokenReason = text
         usage.alert(analytics, result: "accepted")
 
@@ -288,7 +389,10 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         guard let landmarks = face.landmarks,
               let leftEye = landmarks.leftEye,
               let rightEye = landmarks.rightEye else {
-            DispatchQueue.main.async { self.usage.frame(at: frameAt, face: true) }
+            DispatchQueue.main.async {
+                guard self.activityGate.accepts(frameAt: frameAt) else { return }
+                self.usage.frame(at: frameAt, face: true)
+            }
             return
         }
 
@@ -476,12 +580,14 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         }
     }
     
-    private func speakEmergencyStop() {
+    private func speakEmergencyStop(frameAt: TimeInterval) {
         DispatchQueue.main.async {
+            guard self.activityGate.accepts(frameAt: frameAt) else { return }
             let generation = self.voiceGeneration
             for i in 0..<3 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 2.0) {
-                    guard self.voiceGeneration == generation else { return }
+                    guard self.voiceGeneration == generation,
+                          self.activityGate.accepts(frameAt: frameAt) else { return }
                     self.triggerVoiceAlertIfNeeded(reason: .emergencyStop)
                 }
             }
@@ -496,6 +602,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     ) {
         guard let openEye = calibratedOpenEye else {
             DispatchQueue.main.async {
+                guard self.activityGate.accepts(frameAt: frameAt) else { return }
                 self.eyeOpenScore = rawScore
                 self.smoothedEyeOpenScore = smoothedScore
                 self.perclos = 0
@@ -544,7 +651,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
 
                 print("[EMERGENCY] Eyes closed > 4s")
 
-                speakEmergencyStop()
+                speakEmergencyStop(frameAt: frameAt)
             }
 
             if driverFatigueState == .critical {
@@ -646,6 +753,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         if stableState != .normal { detectorEvents.insert("state_" + stableState.rawValue) }
         let observedDetectors = detectorEvents
         DispatchQueue.main.async {
+            guard self.activityGate.accepts(frameAt: frameAt) else { return }
             self.usage.frame(at: frameAt, face: true, active: observedDetectors)
             let previousState = self.driverFatigueState
 
@@ -860,7 +968,10 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     
     @MainActor
     private func speakEmergencyAlert(text: String, analytics: DmsUsageTracker.AlertRef?) {
+        guard monitoringVideoID != nil, activityGate.isFresh(at: ProcessInfo.processInfo.systemUptime) else { return }
         let utterance = AVSpeechUtterance(string: text)
+        activeUtteranceID = ObjectIdentifier(utterance)
+        isSpeakingNow = true
         if let analytics { analyticsUtterances[ObjectIdentifier(utterance)] = analytics }
         usage.alert(analytics, result: "accepted")
         utterance.voice = AVSpeechSynthesisVoice(language: currentSpeechVoiceCode)
@@ -873,6 +984,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     
     @MainActor
     private func triggerVoiceAlertIfNeeded(reason: DriverAlertReason) {
+        guard monitoringVideoID != nil, activityGate.isFresh(at: ProcessInfo.processInfo.systemUptime) else { return }
         let kind: String
         switch reason {
         case .eyesClosed: kind = "eyes_closed"
@@ -888,7 +1000,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         let now = Date()
         
         if reason == .emergencyStop {
-            speechSynthesizer.stopSpeaking(at: .immediate)
+            stopVoice()
             lastVoiceAlertAt = Date()
             lastVoiceAlertReason = reason
             speakEmergencyAlert(text: localizedVoiceText(for: reason), analytics: ref)
@@ -921,9 +1033,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
 
         let text = localizedVoiceText(for: reason)
 
-        DispatchQueue.main.async {
-            self.speakAlert(text: text, analytics: ref)
-        }
+        speakAlert(text: text, analytics: ref)
     }
 
     private func handleNoFace(frameAt: TimeInterval) {
@@ -955,6 +1065,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         }
 
         DispatchQueue.main.async {
+            guard self.activityGate.accepts(frameAt: frameAt) else { return }
             self.usage.frame(at: frameAt, face: false)
             let previousState = self.driverFatigueState
 
@@ -1058,8 +1169,11 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     @MainActor
     func reset() {
         print("[DMS] reset")
-        voiceGeneration = UUID()
-        usage.end()
+        endMonitoring()
+        // Vision never synchronously waits on main; finish the in-flight frame
+        // before clearing detector state. New frames are already blocked.
+        processingLock.lock()
+        defer { processingLock.unlock() }
 
         smoothedEye = 0
         calibratedOpenEye = nil
@@ -1112,13 +1226,8 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         
         lastSpokenHeadTurnDirection = .none
         
-        for entry in speechQueue { usage.alert(entry.analytics, result: "interrupted") }
-        speechQueue.removeAll()
-        isSpeakingNow = false
-        lastSpokenReason = nil
-        for ref in analyticsUtterances.values { usage.alert(ref, result: "interrupted") }
-        analyticsUtterances.removeAll()
-        speechSynthesizer.stopSpeaking(at: .immediate)
+        eyesClosedStartTime = nil
+        emergencyStopTriggered = false
 
         rawFatigueScore = 0
         

@@ -2,6 +2,30 @@ import XCTest
 @testable import TelemetryApp
 @MainActor
 final class DmsUsageTests: XCTestCase {
+    func testActivityGateRejectsLateFramesAcrossStopsAndRestarts() {
+        let gate = DmsActivityGate()
+        XCTAssertFalse(gate.observe(frameAt: 1))
+        gate.begin(at: 10)
+        XCTAssertFalse(gate.observe(frameAt: 9))
+        XCTAssertTrue(gate.observe(frameAt: 11))
+        XCTAssertTrue(gate.isFresh(at: 12))
+        XCTAssertFalse(gate.isFresh(at: 14))
+        gate.end()
+        XCTAssertFalse(gate.accepts(frameAt: 11))
+        XCTAssertFalse(gate.observe(frameAt: 15))
+        gate.begin(at: 20)
+        XCTAssertFalse(gate.accepts(frameAt: 11))
+        XCTAssertTrue(gate.observe(frameAt: 21))
+    }
+
+    func testResumeOnlySameActiveTripInForeground() {
+        let request = DashcamResumeRequest(tripSessionID: "one", previewWasVisible: true, ownership: .videoImplicit)
+        XCTAssertFalse(request.canResume(activeTripID: nil, isForeground: true))
+        XCTAssertFalse(request.canResume(activeTripID: "two", isForeground: true))
+        XCTAssertFalse(request.canResume(activeTripID: "one", isForeground: false))
+        XCTAssertTrue(request.canResume(activeTripID: "one", isForeground: true))
+    }
+
     func testVideoIDAdapterPreservesUUID() throws {
         let id = "vid_12345678-ABCD-1234-ABCD-123456789012"
         let event = try UsageEvent(type: "video_started", version: "1.0", build: 1, videoSessionID: id)

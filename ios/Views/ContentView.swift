@@ -102,7 +102,7 @@ struct ContentView: View {
     @State private var isLoadingTrips: Bool = false
     
     
-    @State private var isPreviewContainerVisible: Bool = false
+    private var isPreviewContainerVisible: Bool { dashcamManager.previewState == .visible }
     
     
     // ===== Stats table help =====
@@ -682,6 +682,17 @@ struct ContentView: View {
                         .padding(.horizontal)
 
 
+                        if dashcamManager.pendingVideoResume != nil, dashcamManager.state == .idle {
+                            HStack {
+                                Text(t(.videoPausedResume))
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Button(t(.stopVideo)) { dashcamManager.cancelPendingVideoResume() }
+                            }
+                            .padding(.horizontal)
+                        }
+
                         if dashcamManager.state == .idle {
                             Picker(t(.camera), selection: Binding(
                                 get: { dashcamManager.cameraMode },
@@ -704,7 +715,6 @@ struct ContentView: View {
                                     try await dashcamManager.requestPermissionsIfNeeded()
                                     try await dashcamManager.startVideoMode(trigger: .userButton)
                                     dashcamManager.showPreview()
-                                    isPreviewContainerVisible = true
                                 } catch {
                                     print("[DashcamUI] start error: \(error)")
                                 }
@@ -724,7 +734,8 @@ struct ContentView: View {
                                     Image(systemName: "record.circle.fill")
                                         .foregroundColor(dashcamManager.state == .stopping ? .orange : .red)
 
-                                    Text(dashcamManager.state == .stopping ? t(.videoSavingInProgress) : t(.videoRecordingInProgress))
+                                    Text(dashcamManager.state == .stopping ? t(.videoSavingInProgress) :
+                                            (dashcamManager.actualRecording ? t(.videoRecordingInProgress) : t(.videoPausedResume)))
                                         .font(.headline)
 
                                     Spacer()
@@ -758,7 +769,7 @@ struct ContentView: View {
                                 
                                 driverFatigueAlertView
                                 
-                                if dashcamManager.cameraMode == .front && dashcamManager.state == .recording {
+                                if dashcamManager.cameraMode == .front && dashcamManager.actualDms {
                                     VStack(alignment: .leading, spacing: 6) {
                                         Text(t(.dmsMonitoringTitle))
                                             .font(.caption)
@@ -809,10 +820,8 @@ struct ContentView: View {
                                         Button {
                                             if isPreviewContainerVisible {
                                                 dashcamManager.hidePreview()
-                                                isPreviewContainerVisible = false
                                             } else {
                                                 dashcamManager.showPreview()
-                                                isPreviewContainerVisible = true
                                             }
                                         } label: {
                                             Label(
@@ -830,7 +839,6 @@ struct ContentView: View {
                                                 tripSessionID: sensorManager.isCollectingNow ? sensorManager.currentSessionId : nil,
                                                 camera: dashcamManager.analyticsCamera, result: "stop")
                                             dashcamManager.hidePreview()
-                                            isPreviewContainerVisible = false
                                             
                                             Task {
                                                 await dashcamManager.stopVideoMode(trigger: .userButton)
@@ -1263,7 +1271,7 @@ struct ContentView: View {
     @ViewBuilder
     private var driverFatigueAlertView: some View {
         if dashcamManager.cameraMode == .front &&
-            dashcamManager.state == .recording {
+            dashcamManager.actualDms {
 
             switch dashcamManager.driverFatigueState {
 
