@@ -2,6 +2,11 @@ import Foundation
 import Combine
 import Network
 import UIKit
+import CoreLocation
+import CoreMotion
+import AVFoundation
+import Photos
+import MetricKit
 
 /// Product analytics only. No driver/device identifiers, coordinates, images or tokens.
 struct UsageEvent: Codable, Equatable {
@@ -291,7 +296,7 @@ final class UsageEventDelivery {
 /// Main-actor lifecycle coordination, independent of the driving telemetry queue.
 /// First-party analytics default on, matching Android. Persist explicit opt-out.
 @MainActor
-final class UsageAnalytics: ObservableObject {
+final class UsageAnalytics: NSObject, ObservableObject {
     static let shared = UsageAnalytics()
     private static let consentKey = "usage_analytics_opt_in_v1"
     static func enabledPreference(_ defaults: UserDefaults = .standard) -> Bool {
@@ -311,6 +316,99 @@ final class UsageAnalytics: ObservableObject {
     private var lastPhase: String?
     private var lastVersion: String?
     private let maxPendingEvents = 10_000
+    private var observedPermissions: [String: String] = [:]
+    private var exitMetricsSubscribed = false
+    private let exitMetricsStartKey = "usage_exit_metrics_start_v1"
+    private let exitMetricsSeenKey = "usage_exit_metrics_seen_v1"
+
+    // Report permission state changes, not repeated calls to already-granted APIs.
+    // The initial resolved status is a snapshot; undetermined states are omitted.
+    func observePermission(_ kind: String, granted: Bool) {
+        guard isEnabled else { return }
+        let result = granted ? "granted" : "denied"
+        guard observedPermissions[kind] != result else { return }
+        if record("permission_result", kind: kind, result: result) {
+            observedPermissions[kind] = result
+        }
+    }
+
+    func observePermissions(location: CLAuthorizationStatus, precise: Bool) {
+        guard isEnabled else { return }
+        if location != .notDetermined {
+            observePermission("ACCESS_FINE_LOCATION", granted: precise && (location == .authorizedAlways || location == .authorizedWhenInUse))
+            observePermission("ACCESS_BACKGROUND_LOCATION", granted: location == .authorizedAlways)
+        }
+        let motion = CMMotionActivityManager.authorizationStatus()
+        if motion != .notDetermined {
+            observePermission("ACTIVITY_RECOGNITION", granted: motion == .authorized)
+        }
+        for (kind, media) in [("CAMERA", AVMediaType.video), ("RECORD_AUDIO", AVMediaType.audio)] {
+            let status = AVCaptureDevice.authorizationStatus(for: media)
+            if status != .notDetermined { observePermission(kind, granted: status == .authorized) }
+        }
+        let photos = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if photos != .notDetermined {
+            observePermission("photo_add_only", granted: photos == .authorized || photos == .limited)
+        }
+    }
+
+    private func startExitMetrics() {
+        guard !exitMetricsSubscribed else { return }
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: exitMetricsStartKey) == nil {
+            defaults.set(Date(), forKey: exitMetricsStartKey)
+        }
+        exitMetricsSubscribed = true
+        MXMetricManager.shared.add(self)
+    }
+
+    private func stopExitMetrics() {
+        if exitMetricsSubscribed { MXMetricManager.shared.remove(self) }
+        exitMetricsSubscribed = false
+        UserDefaults.standard.removeObject(forKey: exitMetricsStartKey)
+        UserDefaults.standard.removeObject(forKey: exitMetricsSeenKey)
+        observedPermissions.removeAll()
+    }
+
+    // MetricKit counts are OS aggregates, not individual exit timestamps.
+    // Record bounded counts per reason with a distinct iOS kind and deduplicate
+    // repeated deliveries. Exclude windows predating collection/consent.
+    private func receiveExitMetrics(_ payloads: [MXMetricPayload]) {
+        guard isEnabled, exitMetricsSubscribed,
+              let start = UserDefaults.standard.object(forKey: exitMetricsStartKey) as? Date else { return }
+        var seen = UserDefaults.standard.stringArray(forKey: exitMetricsSeenKey) ?? []
+        for payload in payloads where payload.timeStampBegin >= start {
+            guard let exit = payload.applicationExitMetrics else { continue }
+            let f = exit.foregroundExitData
+            let b = exit.backgroundExitData
+            let counts: [(String, Int)] = [
+                ("ios_foreground_normal", f.cumulativeNormalAppExitCount),
+                ("ios_foreground_memory_limit", f.cumulativeMemoryResourceLimitExitCount),
+                ("ios_foreground_bad_access", f.cumulativeBadAccessExitCount),
+                ("ios_foreground_abnormal", f.cumulativeAbnormalExitCount),
+                ("ios_foreground_illegal_instruction", f.cumulativeIllegalInstructionExitCount),
+                ("ios_foreground_watchdog", f.cumulativeAppWatchdogExitCount),
+                ("ios_background_normal", b.cumulativeNormalAppExitCount),
+                ("ios_background_memory_limit", b.cumulativeMemoryResourceLimitExitCount),
+                ("ios_background_cpu_limit", b.cumulativeCPUResourceLimitExitCount),
+                ("ios_background_memory_pressure", b.cumulativeMemoryPressureExitCount),
+                ("ios_background_bad_access", b.cumulativeBadAccessExitCount),
+                ("ios_background_abnormal", b.cumulativeAbnormalExitCount),
+                ("ios_background_illegal_instruction", b.cumulativeIllegalInstructionExitCount),
+                ("ios_background_watchdog", b.cumulativeAppWatchdogExitCount),
+                ("ios_background_locked_file", b.cumulativeSuspendedWithLockedFileExitCount),
+                ("ios_background_task_timeout", b.cumulativeBackgroundTaskAssertionTimeoutExitCount)
+            ]
+            for (kind, count) in counts where count > 0 {
+                let key = "\(payload.timeStampBegin.timeIntervalSince1970):\(payload.timeStampEnd.timeIntervalSince1970):\(kind)"
+                guard !seen.contains(key) else { continue }
+                if record("app_exit_detected", kind: kind, result: "aggregate", count: Int64(count)) {
+                    seen.append(key)
+                    UserDefaults.standard.set(Array(seen.suffix(1024)), forKey: exitMetricsSeenKey)
+                }
+            }
+        }
+    }
     private let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8
@@ -337,9 +435,11 @@ final class UsageAnalytics: ObservableObject {
         self.deviceID = deviceID
         if isEnabled {
             startMonitoring()
+            startExitMetrics()
             observeVersion()
             kick()
         } else {
+            stopExitMetrics()
             // Complete opt-out cleanup if the process was killed during an earlier purge.
             do { try openStore().clear(); storageError = false }
             catch { storageError = true }
@@ -364,10 +464,12 @@ final class UsageAnalytics: ObservableObject {
             lastPhase = nil
             lastVersion = nil
             startMonitoring()
+            startExitMetrics()
             record("analytics_enabled")
             observeVersion()
             phaseChanged("app_foreground")
         } else {
+            stopExitMetrics()
             generation = UUID()
             worker?.cancel()
             worker = nil
@@ -867,5 +969,11 @@ enum TripCompletionPolicy {
             return min(0.99, fraction)
         }
         return fraction
+    }
+}
+
+extension UsageAnalytics: MXMetricManagerSubscriber {
+    nonisolated func didReceive(_ payloads: [MXMetricPayload]) {
+        Task { @MainActor in self.receiveExitMetrics(payloads) }
     }
 }

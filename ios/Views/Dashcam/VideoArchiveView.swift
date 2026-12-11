@@ -164,10 +164,11 @@ struct VideoArchiveView: View {
                 }
             }
             .onAppear {
+                UsageAnalytics.shared.record("video_archive_opened")
                 viewModel.reload()
             }
             .sheet(item: $playbackItem) { item in
-                VideoPlayer(player: AVPlayer(url: item.url))
+                AnalyticsArchivePlayer(url: item.url, kind: item.kind, videoSessionID: item.videoSessionID)
                     .ignoresSafeArea()
             }
             .alert(t(.deleteSelectedNormalTitle), isPresented: $showDeleteNormalConfirm) {
@@ -425,16 +426,14 @@ struct VideoArchiveView: View {
                 }
                 let url = item.playbackURL
 
+                let kind = item.kind == .crash ? "crash" : "regular"
+                UsageAnalytics.shared.record("video_play_requested", videoSessionID: item.sessionId, kind: kind)
                 let exists = FileManager.default.fileExists(atPath: url.path)
-                print("[ArchiveDebug] open item id=\(item.id)")
-                print("[ArchiveDebug] open item title=\(item.title)")
-                print("[ArchiveDebug] open item url=\(url.absoluteString)")
-                print("[ArchiveDebug] open item path=\(url.path)")
-                print("[ArchiveDebug] open item exists=\(exists)")
-
                 if exists {
-                    playbackItem = PlaybackItem(url: url)
+                    playbackItem = PlaybackItem(url: url, kind: kind, videoSessionID: item.sessionId)
                 } else {
+                    UsageAnalytics.shared.record("video_play_failed", videoSessionID: item.sessionId,
+                                                 kind: kind, result: "missing_file")
                     showFileMissingAlert = true
                 }
             } label: {
@@ -594,4 +593,6 @@ private enum ArchiveFilter {
 private struct PlaybackItem: Identifiable {
     let id = UUID()
     let url: URL
+    let kind: String
+    let videoSessionID: String?
 }

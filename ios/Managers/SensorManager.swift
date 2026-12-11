@@ -588,6 +588,10 @@ final class SensorManager: NSObject, ObservableObject {
         locationManager.authorizationStatus
     }
 
+    var hasPreciseLocationPermission: Bool {
+        locationManager.accuracyAuthorization == .fullAccuracy
+    }
+
     func requestWhenInUseAuthorization() {
         locationManager.requestWhenInUseAuthorization()
     }
@@ -4755,6 +4759,9 @@ extension SensorManager: CLLocationManagerDelegate {
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         refreshLocationAuthText()
         refreshIdleMonitoringLocation()
+        Task { @MainActor in
+            UsageAnalytics.shared.observePermissions(location: self.locationAuthorizationStatus, precise: self.hasPreciseLocationPermission)
+        }
     }
 
     

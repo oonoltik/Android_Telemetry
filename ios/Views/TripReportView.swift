@@ -85,6 +85,8 @@ struct TripReportView: View {
         languageManager.text(key)
     }
     @State private var showDetails = false
+    @State private var showScoreDetails = false
+    @State private var didRecordAutomaticOpen = false
     @State private var refreshIteration = 0
 
     private let accent = Color(red: 0.98, green: 0.55, blue: 0.10) // ~ #FA8C1A
@@ -135,6 +137,12 @@ struct TripReportView: View {
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button(t(.close)) { dismiss() }
+            }
+        }
+        .onAppear {
+            if refreshPayload != nil && !didRecordAutomaticOpen {
+                didRecordAutomaticOpen = true
+                UsageAnalytics.shared.record("trip_report_opened", tripSessionID: currentReport.session_id, kind: "automatic")
             }
         }
         .sheet(isPresented: $showDetails) {
@@ -368,7 +376,15 @@ struct TripReportView: View {
 
             // EVENTS (like screenshot: warning / stop / uturn)
             // EVENTS (V2)
-            DisclosureGroup(t(.detailsV2)) {
+            DisclosureGroup(t(.detailsV2), isExpanded: Binding(
+                get: { showScoreDetails },
+                set: { expanded in
+                    if expanded && !showScoreDetails {
+                        UsageAnalytics.shared.record("score_details_opened", tripSessionID: currentReport.session_id, kind: "event_breakdown")
+                    }
+                    showScoreDetails = expanded
+                }
+            )) {
                 VStack(spacing: 10) {
                     EventLine(
                         icon: "exclamationmark.triangle.fill",
@@ -431,6 +447,7 @@ struct TripReportView: View {
             // DETAILS BUTTON (снизу карточки)
             Button {
                 
+                UsageAnalytics.shared.record("trip_details_opened", tripSessionID: currentReport.session_id)
                 showDetails = true
             } label: {
                 Text(t(.details))

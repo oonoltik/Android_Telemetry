@@ -108,6 +108,7 @@ struct DriverSetupView: View {
                 }
             }
             .onAppear {
+                UsageAnalytics.shared.record("account_opened")
                 driverId = sensorManager.driverId
             }
         }

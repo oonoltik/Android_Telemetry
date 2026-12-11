@@ -87,6 +87,7 @@ struct TelemetryAppApp: App {
 
                     case .active:
                         UsageAnalytics.shared.phaseChanged("app_foreground")
+                        UsageAnalytics.shared.observePermissions(location: sensorManager.locationAuthorizationStatus, precise: sensorManager.hasPreciseLocationPermission)
                         sensorManager.restoreProtectedIdentityIfNeeded()
                         if UserDefaults.standard.bool(forKey: "didShowPermissionOnboarding") {
                             dayMonitoring.reconcileRequestedMonitoring(

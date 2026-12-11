@@ -81,13 +81,23 @@ final class VideoArchiveViewModel: ObservableObject {
     }
 
     func deleteItems(ids: [String]) {
+        let targets = items.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        let kind = targets.count == 1 ? (targets[0].kind == .crash ? "crash" : "regular") : "batch"
         do {
             try archiveStore.deleteArchiveItems(ids: ids)
             for id in ids {
                 selectedIds.remove(id)
             }
             reload()
+            let remaining = Set(items.map(\.id))
+            let removed = targets.filter {
+                !remaining.contains($0.id) && !FileManager.default.fileExists(atPath: $0.playbackURL.path)
+            }.count
+            UsageAnalytics.shared.record("video_delete_result", kind: kind,
+                result: removed == targets.count ? "ok" : (removed > 0 ? "partial" : "error"), count: Int64(removed))
         } catch {
+            UsageAnalytics.shared.record("video_delete_result", kind: kind, result: "error")
             errorText = error.localizedDescription
         }
     }
@@ -127,8 +137,11 @@ final class VideoArchiveViewModel: ObservableObject {
             return
         }
 
+        let kind = itemsToSave.count == 1 ? (itemsToSave[0].kind == .crash ? "crash" : "regular") : "batch"
         let granted = await requestPhotoLibraryAccess()
+        UsageAnalytics.shared.observePermission("photo_add_only", granted: granted)
         guard granted else {
+            UsageAnalytics.shared.record("video_export_result", kind: kind, result: "error", count: 0)
             saveResultText = LocalizationCatalog.text(.dashcamErrorPhotoLibraryDenied)
             return
         }
@@ -153,6 +166,8 @@ final class VideoArchiveViewModel: ObservableObject {
             }
         }
 
+        UsageAnalytics.shared.record("video_export_result", kind: kind,
+            result: failed == 0 ? "ok" : (saved > 0 ? "partial" : "error"), count: Int64(saved))
         if failed == 0 {
             saveResultText = String(format: LocalizationCatalog.text(.savedToLibraryFormat), saved)
         } else {

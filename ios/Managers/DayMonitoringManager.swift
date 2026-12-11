@@ -60,6 +60,9 @@ final class DayMonitoringManager: ObservableObject {
         let authorized = CMMotionActivityManager.authorizationStatus() == .authorized
         if motionAvailable != available { motionAvailable = available }
         if motionAuthorized != authorized { motionAuthorized = authorized }
+        if CMMotionActivityManager.authorizationStatus() != .notDetermined {
+            UsageAnalytics.shared.observePermission("ACTIVITY_RECOGNITION", granted: authorized)
+        }
     }
 
     private func retryAuthorizationIfNeeded() {

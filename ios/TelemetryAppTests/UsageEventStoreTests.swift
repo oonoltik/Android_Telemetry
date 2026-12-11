@@ -14,6 +14,51 @@ final class UsageEventStoreTests: XCTestCase {
         XCTAssertTrue(UsageAnalytics.enabledPreference(defaults))
     }
 
+    func testAndroidParityNewEventWireContractsAndPersistentQueue() throws {
+        let cases: [(String, String?, String?, Int64?, Int64?)] = [
+            ("settings_opened", nil, nil, nil, nil),
+            ("setting_changed", "language", "russian", nil, nil),
+            ("permission_result", "ACCESS_FINE_LOCATION", "granted", nil, nil),
+            ("account_opened", nil, nil, nil, nil),
+            ("account_delete_result", nil, "error", nil, nil),
+            ("guide_opened", nil, nil, nil, nil),
+            ("trip_report_opened", "automatic", nil, nil, nil),
+            ("trip_report_result", nil, "queued", nil, nil),
+            ("trip_archive_opened", nil, nil, nil, nil),
+            ("trip_details_opened", nil, nil, nil, nil),
+            ("score_details_opened", "event_breakdown", nil, nil, nil),
+            ("video_archive_opened", nil, nil, nil, nil),
+            ("video_play_requested", "regular", nil, nil, nil),
+            ("video_play_started", "regular", nil, nil, nil),
+            ("video_play_failed", "crash", "missing_file", nil, nil),
+            ("video_delete_result", "batch", "partial", nil, 2),
+            ("video_export_result", "batch", "ok", nil, 3),
+            ("crash_clip_upload_result", "upload", "retry", nil, nil),
+            ("glass_game_opened", nil, nil, nil, nil),
+            ("glass_game_started", nil, nil, nil, nil),
+            ("glass_game_ended", nil, "aborted", 1800, nil),
+            ("app_exit_detected", "ios_background_memory_pressure", "aggregate", nil, 2)
+        ]
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try UsageEventStore(directory: dir)
+        let events = try cases.map { entry in
+            try UsageEvent(type: entry.0, version: "1.0.4", build: 17,
+                           kind: entry.1, result: entry.2, durationMS: entry.3, count: entry.4)
+        }
+        XCTAssertEqual(Set(events.map(\.event_id)).count, 22)
+        for event in events { try store.append(event) }
+        let restored = try UsageEventStore(directory: dir).pending()
+        XCTAssertEqual(Set(restored.map(\.event_id)), Set(events.map(\.event_id)))
+        let encoded = try UsageEventStore.encodeBatch(restored)
+        let decoded = try JSONDecoder().decode(UsageEventBatch.self, from: encoded)
+        XCTAssertEqual(decoded.events, restored)
+        let wire = String(decoding: encoded, as: UTF8.self)
+        XCTAssertFalse(wire.contains("driver_id"))
+        XCTAssertFalse(wire.contains("device_id"))
+        XCTAssertFalse(wire.contains("fileURL"))
+    }
+
     private func temporaryDirectory() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     }

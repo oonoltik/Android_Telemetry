@@ -354,10 +354,12 @@ final class DashcamManager: NSObject, ObservableObject {
 
     func requestPermissionsIfNeeded() async throws {
         let cameraGranted = await capabilityService.requestCameraAccess()
+        UsageAnalytics.shared.observePermission("CAMERA", granted: cameraGranted)
         guard cameraGranted else { throw DashcamError.cameraPermissionDenied }
 
         if settingsStore.enableMicrophone {
             let micGranted = await capabilityService.requestMicrophoneAccess()
+            UsageAnalytics.shared.observePermission("RECORD_AUDIO", granted: micGranted)
             guard micGranted else { throw DashcamError.microphonePermissionDenied }
         }
     }

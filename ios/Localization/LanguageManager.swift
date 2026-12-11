@@ -23,8 +23,11 @@ final class LanguageManager: ObservableObject {
     }
 
     func setLanguage(_ language: AppLanguage) {
+        guard currentLanguage != language else { return }
         currentLanguage = language
         UserDefaults.standard.set(language.rawValue, forKey: StorageKeys.language)
+        UsageAnalytics.shared.record("setting_changed", kind: "language",
+                                     result: String(describing: language).lowercased())
     }
 
     func text(_ key: LocalizationKey) -> String {

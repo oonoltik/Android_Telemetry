@@ -583,6 +583,8 @@ final class CrashClipCoordinator {
             let fileURL = absoluteCrashFileURL(from: item.relativeFilePath)
 
             guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                UsageAnalytics.shared.record("crash_clip_upload_result", videoSessionID: item.videoSessionId,
+                                             kind: "missing_file", result: "error")
                 log("Crash clip file missing, dropping upload task: \(fileURL.lastPathComponent)", crashId: item.crashId)
                 pendingCrashVideoUploadQueue.removeAll(where: { $0.crashId == item.crashId })
                 persistPendingCrashVideoUploadQueue()
@@ -608,6 +610,14 @@ final class CrashClipCoordinator {
 
             let result = uploadOutcome.result
             let uploadErrorText = uploadOutcome.errorText
+            let analyticsResult: String
+            switch result {
+            case .success: analyticsResult = "ok"
+            case .permanentFailure: analyticsResult = "error"
+            case .retryableFailure: analyticsResult = "retry"
+            }
+            UsageAnalytics.shared.record("crash_clip_upload_result", videoSessionID: item.videoSessionId,
+                                         kind: "upload", result: analyticsResult)
             
             log("retryCount=\(item.retryCount)", crashId: item.crashId)
             if item.retryCount > 10 {

@@ -245,6 +245,7 @@ struct SettingsView: View {
             }
             .onAppear {
                 driverDraft = sensorManager.driverId
+                UsageAnalytics.shared.record("settings_opened")
             }
             .alert(t(.deleteAccountTitle), isPresented: $showingDeleteAccountAlert) {
                 Button(t(.delete), role: .destructive) {
@@ -253,6 +254,7 @@ struct SettingsView: View {
                             try await sensorManager.deleteAccountInApp()
                             dismiss()
                         } catch {
+                            UsageAnalytics.shared.record("account_delete_result", result: "error")
                             deleteAccountError = error.localizedDescription
                         }
                     }

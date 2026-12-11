@@ -659,6 +659,7 @@ struct WaterGlassView: View {
                 
                    glassGameId = UUID().uuidString
                    windowOpenedAt = Date()
+                   UsageAnalytics.shared.record("glass_game_opened")
                    windowClosedAt = nil
                    gameStartedAt = nil
                    gameEndedAt = nil
@@ -813,6 +814,7 @@ struct WaterGlassView: View {
                 let grace: TimeInterval = 1.5
                 if now.timeIntervalSince(gameStartTime) > grace {
                     gameStartedAt = Date()
+                    UsageAnalytics.shared.record("glass_game_started")
                 }
             }
 
@@ -1214,6 +1216,11 @@ struct WaterGlassView: View {
         NetworkManager.shared.uploadGlassGame(batch: batch, sessionId: sessionId, completion: nil)
 
         didEnqueueGlassGameBatch = true
+        if let started = gameStartedAt {
+            let duration = Int64(max(0, min(604_800, (gameEndedAt ?? closed).timeIntervalSince(started))) * 1000)
+            UsageAnalytics.shared.record("glass_game_ended", result: aborted ? "aborted" : "completed",
+                                         durationMS: duration)
+        }
         try? FileManager.default.removeItem(at: glassGameDraftURL)
     }
     

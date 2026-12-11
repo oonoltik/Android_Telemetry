@@ -197,6 +197,7 @@ struct TripsArchiveView: View {
         }
         .navigationTitle(t(.tripArchiveTitle))
         .onAppear {
+            UsageAnalytics.shared.record("trip_archive_opened")
             updatePendingFinishes()
             NetworkManager.shared.recoverPendingTripsOnForeground()
             load()
@@ -312,6 +313,7 @@ struct TripsArchiveView: View {
         }
         
         private func load() {
+            UsageAnalytics.shared.record("trip_report_opened", tripSessionID: sessionId, kind: "manual")
             isLoading = true
             errorText = nil
             report = nil
@@ -327,8 +329,11 @@ struct TripsArchiveView: View {
                     self.isLoading = false
                     switch result {
                     case .success(let r):
+                        UsageAnalytics.shared.record("trip_report_result", tripSessionID: sessionId,
+                            result: r.local_status == .queued ? "queued" : "ok")
                         self.report = r
                     case .failure(let err):
+                        UsageAnalytics.shared.record("trip_report_result", tripSessionID: sessionId, result: "error")
                         self.errorText = localizedArchiveError(err)
                     }
                 }

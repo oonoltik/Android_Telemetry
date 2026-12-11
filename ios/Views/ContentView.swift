@@ -1635,6 +1635,8 @@ case .failure(let error):
 
                     switch result {
                     case .success(let report):
+                        UsageAnalytics.shared.record("trip_report_result", tripSessionID: stoppedSession,
+                            result: report.local_status == .queued ? "queued" : "ok")
                         // На авто лучше без дополнительной вибрации (можно оставить success если хочешь)
                         saveTripReportToDisk(report)
                         self.tripReport = report
@@ -1664,6 +1666,7 @@ case .failure(let error):
                         if self.finishStatusText.isEmpty || self.finishStatusText == t(.tripFinishingGettingReport) {
                             self.finishStatusText = self.offlineFinishMessage
                         }
+                        UsageAnalytics.shared.record("trip_report_result", tripSessionID: stoppedSession, result: "error")
                         self.lastFinishError = "FinishTrip error: \(error.localizedDescription)"
                         self.isStopFlowActive = false
                     }
@@ -1804,6 +1807,8 @@ case .failure(let error):
 
                     switch result {
                     case .success(let report):
+                        UsageAnalytics.shared.record("trip_report_result", tripSessionID: stoppedSession,
+                            result: report.local_status == .queued ? "queued" : "ok")
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
                         saveTripReportToDisk(report)
                         self.tripReport = report
@@ -1839,6 +1844,7 @@ case .failure(let error):
                             self.finishStatusText = self.offlineFinishMessage
                         }
 
+                        UsageAnalytics.shared.record("trip_report_result", tripSessionID: stoppedSession, result: "error")
                         self.lastFinishError = "FinishTrip error: \(error.localizedDescription)"
                         self.isStopFlowActive = false
                     }
@@ -2286,6 +2292,7 @@ struct DriveTelemetryGuideView: View {
             }
             .background(Color.black)
             .onAppear {
+                UsageAnalytics.shared.record("guide_opened")
                 lastIsPortrait = isPortrait
             }
             .onChange(of: page) { newPage in
