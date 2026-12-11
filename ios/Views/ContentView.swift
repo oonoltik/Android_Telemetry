@@ -396,7 +396,13 @@ struct ContentView: View {
                     _TripStateBadgeView(
                         isTripActive: isTripActive,
                         activeText: t(.recording),
-                        idleText: t(.ready)
+                        idleText: trackingMode == .dayMonitoring
+                            ? t(dayMonitoring.isEnabled
+                                ? (sensorManager.isLocationAlwaysAuthorized ? .monitoringWaitingForTrip : .alwaysRequiredMessage)
+                                : .monitoringOff)
+                            : t(.ready),
+                        idleColor: trackingMode == .dayMonitoring &&
+                            (!dayMonitoring.isEnabled || !sensorManager.isLocationAlwaysAuthorized) ? .gray : .green
                     )
                     
                     if FeatureFlags.isDeveloperBuild {
@@ -915,7 +921,7 @@ struct ContentView: View {
                                 }
                             }
 
-                            Toggle(t(.monitoring), isOn: Binding(
+                            Toggle(t(.automaticTripMonitoring), isOn: Binding(
                                 get: { dayMonitoring.isEnabled },
                                 set: { dayMonitoring.setEnabled($0) }
                             ))
@@ -1188,6 +1194,12 @@ struct ContentView: View {
                     handleAutoStopTriggered(reason: reason)
                 }
                 
+                .onReceive(NotificationCenter.default.publisher(for: .tripFinishConfirmed)) { _ in
+                    Task { @MainActor in
+                        fetchRecentTrips()
+                        await refreshHomeMetrics()
+                    }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: .driverIdDidChange)) { _ in
                     Task { @MainActor in
                         resetHomeScreenForDriverChange()

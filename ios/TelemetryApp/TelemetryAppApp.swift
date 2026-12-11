@@ -87,6 +87,7 @@ struct TelemetryAppApp: App {
 
                     case .active:
                         UsageAnalytics.shared.phaseChanged("app_foreground")
+                        NetworkManager.shared.recoverPendingTripsOnForeground()
                         dashcamManager.applicationDidBecomeActive()
 
                     case .inactive:

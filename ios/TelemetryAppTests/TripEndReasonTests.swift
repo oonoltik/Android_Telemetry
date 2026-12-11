@@ -13,6 +13,15 @@ final class TripEndReasonTests: XCTestCase {
         }
     }
 
+    func testAutomaticStartCreditsOnlyFreshObservedActivity() {
+        XCTAssertEqual(AutoTripActivityTiming.startCredit(age: 7, enabledFor: 20), 7)
+        XCTAssertEqual(AutoTripActivityTiming.startCredit(age: 35, enabledFor: 40), 10)
+        XCTAssertEqual(AutoTripActivityTiming.startCredit(age: 35, enabledFor: 3), 3)
+        XCTAssertEqual(AutoTripActivityTiming.startCredit(age: 61, enabledFor: 100), 0)
+        XCTAssertEqual(AutoTripActivityTiming.startCredit(age: -2, enabledFor: 30), 0)
+        XCTAssertEqual(AutoTripActivityTiming.startCredit(age: .infinity, enabledFor: 30), 0)
+    }
+
     func testCanonicalVocabulary() {
         for reason in TripEndReason.allCases {
             XCTAssertEqual(TripEndReason.canonical(reason.rawValue), reason.rawValue)

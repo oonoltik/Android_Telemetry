@@ -462,6 +462,22 @@ final class NetworkManager {
         pathMonitor.start(queue: pathQueue)
     }
 
+    func recoverPendingTripsOnForeground() {
+        sendQueue.async {
+            if !self.unreadableIngestFiles.isEmpty { self.restoreIngestIndexLocked() }
+            self.kickoffIfNeeded()
+        }
+        if pendingFinishCount() > 0 {
+            scheduleRecovery(reason: "foreground or archive")
+        }
+    }
+
+    func pendingFinishCount(driverId: String, deviceId: String) -> Int {
+        loadPendingFinishes().filter {
+            $0.device_id == deviceId && (driverId.isEmpty || $0.driver_id == driverId)
+        }.count
+    }
+
     private func scheduleRecovery(reason: String) {
         recoveryQueue.async {
             guard !self.recoveryScheduled else { return }
@@ -1248,8 +1264,12 @@ if attempt == 0 {
                 self.performFinishTrip(pending: pending, attempt: 0, storePendingOnFailure: false) { result in
                     self.finishQueue.async {
                         self.activeFinishSessions.remove(pending.session_id)
-                        if case .failure = result {
+                        if case .failure(let error) = result {
+                            let code = (error as NSError).code
+                            FileLogger.shared.log("[TRIP_FINISH] failed code=\(code)")
                             self.scheduleRecovery(reason: "finish still pending")
+                        } else {
+                            FileLogger.shared.log("[TRIP_FINISH] confirmed")
                         }
                         DispatchQueue.main.async { completion(result) }
                     }
@@ -1898,7 +1918,12 @@ if let json = String(data: bodyData, encoding: .utf8) {
             var items = self.loadPendingFinishes()
             let before = items.count
             items.removeAll { $0.session_id == sessionId }
-            if items.count != before { self.savePendingFinishes(items) }
+            if items.count != before {
+                self.savePendingFinishes(items)
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .tripFinishConfirmed, object: nil)
+                }
+            }
         }
     }
 
@@ -2275,3 +2300,8 @@ extension Notification.Name {
         Notification.Name("NetworkManagerDeliveryStatsDidUpdate")
 }
 
+
+
+extension Notification.Name {
+    static let tripFinishConfirmed = Notification.Name("tripFinishConfirmed")
+}

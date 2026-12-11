@@ -11,11 +11,12 @@ struct _TripStateBadgeView: View {
     let isTripActive: Bool
     let activeText: String
     let idleText: String
+    var idleColor: Color = .green
 
     var body: some View {
         HStack(spacing: 12) {
             Circle()
-                .fill(isTripActive ? Color.red : Color.green)
+                .fill(isTripActive ? Color.red : idleColor)
                 .frame(width: 12, height: 12)
 
             Text(isTripActive ? activeText : idleText)

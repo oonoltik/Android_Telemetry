@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Combine
 
 struct TripsArchiveView: View {
     
@@ -33,6 +34,14 @@ struct TripsArchiveView: View {
     @State private var trips: [TripSummary] = []
     @State private var isLoading: Bool = false
     @State private var errorText: String? = nil
+    @State private var pendingFinishes = 0
+    @State private var loadGeneration = UUID()
+    @Environment(\.scenePhase) private var scenePhase
+    private func updatePendingFinishes() {
+        pendingFinishes = NetworkManager.shared.pendingFinishCount(
+            driverId: sensorManager.isDriverAuthorizedOnThisDevice ? sensorManager.driverId : "",
+            deviceId: sensorManager.deviceIdForDisplay)
+    }
     
     private let isoParser: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -85,6 +94,20 @@ struct TripsArchiveView: View {
     
     var body: some View {
         VStack {
+            if pendingFinishes > 0 {
+                HStack {
+                    Label(String(format: t(.pendingTripFinishes), pendingFinishes), systemImage: "clock")
+                        .font(.footnote)
+                    Spacer()
+                    Button(t(.retry)) {
+                        NetworkManager.shared.recoverPendingTripsOnForeground()
+                        load()
+                    }
+                    .font(.footnote)
+                }
+                .foregroundColor(.secondary)
+                .padding(.horizontal)
+            }
             if isLoading {
                 ProgressView(t(.loading))
                     .padding()
@@ -174,7 +197,24 @@ struct TripsArchiveView: View {
         }
         .navigationTitle(t(.tripArchiveTitle))
         .onAppear {
+            updatePendingFinishes()
+            NetworkManager.shared.recoverPendingTripsOnForeground()
             load()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                updatePendingFinishes()
+                load()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .tripFinishConfirmed)) { _ in
+            updatePendingFinishes()
+            load()
+        }
+        .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in
+            let previous = pendingFinishes
+            updatePendingFinishes()
+            if previous != pendingFinishes { load() }
         }
     }
     
@@ -182,6 +222,8 @@ struct TripsArchiveView: View {
     
     
     private func load() {
+        let generation = UUID()
+        loadGeneration = generation
         isLoading = true
         errorText = nil
 
@@ -198,7 +240,9 @@ struct TripsArchiveView: View {
             limit: 30
         ) { result in
             DispatchQueue.main.async {
+                guard self.loadGeneration == generation else { return }
                 self.isLoading = false
+                self.updatePendingFinishes()
                 switch result {
                 case .success(let items):
                     self.trips = items

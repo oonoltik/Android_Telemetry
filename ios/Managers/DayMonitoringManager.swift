@@ -9,6 +9,14 @@ import Foundation
 import CoreMotion
 import SwiftUI
 import Combine
+import UIKit
+
+enum AutoTripActivityTiming {
+    static func startCredit(age: TimeInterval, enabledFor: TimeInterval, threshold: TimeInterval = 10) -> TimeInterval {
+        guard age.isFinite, age >= 0, age <= 60, enabledFor.isFinite, enabledFor >= 0 else { return 0 }
+        return min(age, enabledFor, threshold)
+    }
+}
 
 @MainActor
 final class DayMonitoringManager: ObservableObject {
@@ -52,6 +60,8 @@ final class DayMonitoringManager: ObservableObject {
     private var finishing = false
     private var activityGeneration = UUID()
     private var activityTimer: Timer?
+    private var enabledUptime: TimeInterval = 0
+    private var lastActivityStartDate: Date?
     private var lastAutomotive: Bool?
     private var automotiveUptime: TimeInterval?
     private var nonAutomotiveUptime: TimeInterval?
@@ -76,6 +86,7 @@ final class DayMonitoringManager: ObservableObject {
             return
         }
         isEnabled = true
+        enabledUptime = ProcessInfo.processInfo.systemUptime
         state = .idle
         lastTripFinishStatus = ""
         resetActivityCandidate()
@@ -99,6 +110,7 @@ final class DayMonitoringManager: ObservableObject {
     }
 
     private func resetActivityCandidate() {
+        lastActivityStartDate = nil
         lastAutomotive = nil
         automotiveUptime = nil
         nonAutomotiveUptime = nil
@@ -133,13 +145,20 @@ final class DayMonitoringManager: ObservableObject {
     }
 
     private func handle(activity: CMMotionActivity) {
+        if let last = lastActivityStartDate, activity.startDate < last { return }
+        lastActivityStartDate = activity.startDate
         lastActivityText = formatActivity(activity)
-        let automotive = activity.automotive && activity.confidence != .low
+        let automotive = activity.automotive && (state == .inTrip || activity.confidence != .low)
         let now = ProcessInfo.processInfo.systemUptime
         if lastAutomotive != automotive {
             lastAutomotive = automotive
-            automotiveUptime = automotive ? now : nil
+            let age = Date().timeIntervalSince(activity.startDate)
+            let credit = automotive && state == .idle
+                ? AutoTripActivityTiming.startCredit(age: age, enabledFor: now - enabledUptime, threshold: startConfirmSec)
+                : 0
+            automotiveUptime = automotive ? now - credit : nil
             nonAutomotiveUptime = automotive ? nil : now
+            FileLogger.shared.log("[AUTO_TRIP] automotive=\(automotive) confidence=\(activity.confidence.rawValue) callback_age_sec=\(age) start_credit_sec=\(credit)")
         }
         evaluateActivity()
     }
@@ -175,6 +194,7 @@ final class DayMonitoringManager: ObservableObject {
         guard sensorManager.isCollectingNow else { return }
         autoTripSessionId = sensorManager.currentSessionId
         state = .inTrip
+        FileLogger.shared.log("[AUTO_TRIP] started confirmation_sec=\(automotiveUptime.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0)")
     }
 
     private func stopTripAuto(reason: String) {
@@ -195,8 +215,19 @@ final class DayMonitoringManager: ObservableObject {
         let context = sensorManager.makeDeviceContextPayload()
         let tail = sensorManager.makeTailActivityContext(windowSec: 120.0)
 
+        var backgroundTask = UIBackgroundTaskIdentifier.invalid
+        let endBackgroundTask = {
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
+            }
+        }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Automatic trip finish") {
+            DispatchQueue.main.async { endBackgroundTask() }
+        }
+
         sensorManager.stopAndDrainUploads(reason: reason) { [weak self] _ in
-            guard let self else { return }
+            guard let self else { endBackgroundTask(); return }
             NetworkManager.shared.finishTrip(
                 sessionId: ownedSessionId, driverId: owner, deviceId: device,
                 trackingMode: "day_monitoring", transportMode: "car",
@@ -205,6 +236,7 @@ final class DayMonitoringManager: ObservableObject {
                 expectedBatches: self.sensorManager.createdBatchesCount
             ) { _ in
                 Task { @MainActor in
+                    endBackgroundTask()
                     if self.sensorManager.currentSessionId == ownedSessionId && !self.sensorManager.isCollectingNow {
                         self.sensorManager.finalizeTripOwnerAfterFinish()
                         self.sensorManager.applyPendingDriverIdIfNeeded()
