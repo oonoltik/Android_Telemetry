@@ -237,17 +237,10 @@ struct ContentView: View {
     
     
     private var shouldShowTripSummaryCard: Bool {
-        if trackingMode == .singleTrip {
-            // Старое поведение “Одна поездка”: карточка появляется, когда есть ненулевое время
-            return sensorManager.currentTripElapsedSec > 0
-        }
-
-        // Режим “Мониторинг дня”:
-        // показываем карточку ТОЛЬКО если реально идёт поездка (авто или ручная),
-        // иначе (idle + не collecting) скрываем.
-        return sensorManager.isCollectingNow || dayMonitoring.state == .inTrip
+        sensorManager.isCollectingNow ||
+            (sensorManager.currentTripTrackingMode != "day_monitoring" && sensorManager.currentTripElapsedSec > 0)
     }
-    
+
     @MainActor
     private func resetHomeScreenForDriverChange() {
         homeMetrics = nil
@@ -574,31 +567,6 @@ struct ContentView: View {
                         .cornerRadius(12)
                     }
                     
-                    // Manual / automatic trips are public features.
-                    // Developer diagnostics remain separately gated.
-                    Group {
-                        Picker("", selection: Binding(
-                            get: { trackingModeRaw },
-                            set: { raw in
-                                guard !sensorManager.isTripTransitioning,
-                                      !sensorManager.isCollectingNow || dayMonitoring.ownsActiveTrip else { return }
-                                let newMode = TrackingMode(rawValue: raw) ?? .singleTrip
-                                trackingModeRaw = newMode.rawValue
-                                dayMonitoring.setEnabled(newMode == .dayMonitoring)
-                            }
-                        )) {
-                            ForEach(TrackingMode.allCases) { mode in
-                                Text(mode.title).tag(mode.rawValue)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .disabled(sensorManager.isTripTransitioning ||
-                                  (sensorManager.isCollectingNow && !dayMonitoring.ownsActiveTrip))
-                        .accessibilityIdentifier("trip_tracking_mode")
-                        .padding(.horizontal)
-                    }
-                        
-                 
                     // ===== Start / Stop =====
                     
                     if sensorManager.ingestStorageWarning {
@@ -608,12 +576,12 @@ struct ContentView: View {
                             .foregroundColor(.orange)
                             .padding(.horizontal)
                     }
-                    if trackingMode == .singleTrip {
+                    Group {
                         _StartStopControlsView(
                             startTitle: t(.start),
                             stopTitle: t(.stop),
                             canStart: !sensorManager.ingestStorageBlocked && !sensorManager.isTripTransitioning && (!sensorManager.isCollectingNow || dashcamManager.allowsManualTripStartDuringVideo) && !sensorManager.driverId.isEmpty,
-                            canStop: sensorManager.isCollectingNow && !dashcamManager.shouldBlockTripStopButton && !isStopFlowActive && !stopLockedUntilNextStart,
+                            canStop: sensorManager.isCollectingNow && !sensorManager.isTripTransitioning && !dashcamManager.shouldBlockTripStopButton && !isStopFlowActive && !stopLockedUntilNextStart,
                             onStart: {
                                 guard !sensorManager.isTripTransitioning else { return }
                                 stopRequestId = UUID()
@@ -659,11 +627,12 @@ struct ContentView: View {
                                         sensorManager.markScreenInteractionInApp()
                                     }
                             } label: {
-                                Label(t(.tripHistory), systemImage: "clock.arrow.circlepath")
+                                Text(t(.tripHistory))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 10)
                             }
                             .buttonStyle(.bordered)
+                            .accessibilityIdentifier("trip_archive")
 
                             NavigationLink {
                                 VideoArchiveView(
@@ -674,11 +643,12 @@ struct ContentView: View {
                                     isInteractionLocked: dashcamManager.isVideoModeActive
                                 )
                             } label: {
-                                Label(t(.videoArchiveTitle), systemImage: "internaldrive")
+                                Text(t(.videoArchiveTitle))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 10)
                             }
                             .buttonStyle(.bordered)
+                            .accessibilityIdentifier("video_archive")
 
                         }
                         .padding(.horizontal)
@@ -692,18 +662,6 @@ struct ContentView: View {
                                 Spacer()
                                 Button(t(.stopVideo)) { dashcamManager.cancelPendingVideoResume() }
                             }
-                            .padding(.horizontal)
-                        }
-
-                        if dashcamManager.state == .idle {
-                            Picker(t(.camera), selection: Binding(
-                                get: { dashcamManager.cameraMode },
-                                set: { dashcamManager.setCameraMode($0) }
-                            )) {
-                                Text(t(.roadCamera)).tag(DashcamCameraMode.rear)
-                                Text(t(.driverCamera)).tag(DashcamCameraMode.front)
-                            }
-                            .pickerStyle(.segmented)
                             .padding(.horizontal)
                         }
 
@@ -722,13 +680,27 @@ struct ContentView: View {
                                 }
                             }
                         } label: {
-                            Label(t(.dashcam), systemImage: "video")
+                            Text(t(.dashcam))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
                         }
                         .buttonStyle(.bordered)
                         .padding(.horizontal)
                         .disabled(dashcamManager.state != .idle || sensorManager.driverId.isEmpty)
+                        .accessibilityIdentifier("video_mode")
+
+                        Picker(t(.camera), selection: Binding(
+                            get: { dashcamManager.cameraMode },
+                            set: { dashcamManager.setCameraMode($0) }
+                        )) {
+                            Text(t(.roadCamera)).tag(DashcamCameraMode.rear)
+                            Text(t(.driverCamera)).tag(DashcamCameraMode.front)
+                        }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal)
+                        .disabled(dashcamManager.state != .idle)
+                        .accessibilityIdentifier("video_camera_selector")
+
                         
                         if dashcamManager.state == .recording || dashcamManager.state == .preparing || dashcamManager.state == .stopping {
                             VStack(spacing: 12) {
@@ -858,27 +830,36 @@ struct ContentView: View {
                         }
                     }
                     
-                    // ===== Live visualization: glass of water =====
-                
-                    
-                    Button {
-                        sensorManager.markScreenInteractionInApp()
-
-                        showWaterGlass = true
-                    } label: {
-                        Label(t(.saveFishGame), systemImage: "water.waves")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                    }
-                    .buttonStyle(.bordered)
-                    .padding(.horizontal)
-
-                    .padding(.top, 12)   // отступ от предыдущего блока}
-
-                    
-                    if trackingMode == .dayMonitoring {
-                        VStack(spacing: 12) {
-
+                    // Independent automatic-trip preference; manual controls remain visible.
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle(isOn: Binding(
+                            get: { trackingMode == .dayMonitoring },
+                            set: { enabled in
+                                guard !sensorManager.isTripTransitioning else { return }
+                                trackingModeRaw = enabled ? TrackingMode.dayMonitoring.rawValue : TrackingMode.singleTrip.rawValue
+                                dayMonitoring.setEnabled(enabled && sensorManager.isDriverAuthorizedOnThisDevice)
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(t(.automaticTripsTitle))
+                                    .font(.subheadline.weight(.semibold))
+                                Text(t(.automaticTripsSubtitle))
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .accessibilityIdentifier("automatic_trip_monitoring")
+                        .disabled(sensorManager.isTripTransitioning)
+                        if trackingMode == .dayMonitoring {
+                            if !sensorManager.isLocationAlwaysAuthorized {
+                                Text(t(.alwaysRequiredMessage))
+                                    .font(.footnote)
+                                    .foregroundColor(.orange)
+                                Button(t(.openIOSSettings)) { sensorManager.openSystemSettings() }
+                            }
+                            Text(t(.automaticTripsTransportNote))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                             if FeatureFlags.isDeveloperBuild {
                                 HStack {
                                     Text("\(t(.monitoring)):")
@@ -917,41 +898,27 @@ struct ContentView: View {
                                 }
                             }
 
-                            Text(t(.dayMonitoringNote))
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(12)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal)
 
-                            if dayMonitoring.isEnabled && !sensorManager.isLocationAlwaysAuthorized {
-                                Text(t(.alwaysRequiredMessage))
-                                    .font(.footnote)
-                                    .foregroundColor(.orange)
-                                Button(t(.openIOSSettings)) {
-                                    sensorManager.openSystemSettings()
-                                }
-                            }
-                        }
-                        .padding(.horizontal)
+                    // ===== Live visualization: glass of water =====
+                    Button {
+                        sensorManager.markScreenInteractionInApp()
+
+                        showWaterGlass = true
+                    } label: {
+                        Label(t(.saveFishGame), systemImage: "water.waves")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
                     }
-                    
-                    
-                    
-                    if FeatureFlags.isDeveloperBuild {
-                        NavigationLink {
-                            TripsArchiveView()
-                                .onAppear {
-                                    sensorManager.markScreenInteractionInApp()
-                                }
-                        } label: {
-                            Text(t(.viewTripHistory))
-                                .frame(maxWidth: .infinity)
-                                .padding()
-                        }
-                        .buttonStyle(.bordered)
-                        .padding(.horizontal)
-                        .disabled(sensorManager.driverId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    
+                    .buttonStyle(.bordered)
+                    .padding(.horizontal)
+                    .accessibilityIdentifier("save_fish_game")
+
+
                     // ===== Trip finish status =====
                     if !finishStatusText.isEmpty || lastFinishError != nil {
                         
@@ -1177,9 +1144,20 @@ struct ContentView: View {
                     }
                 }
                 .onChange(of: sensorManager.isDriverAuthorizedOnThisDevice) { authorized in
-                    if authorized && trackingMode == .dayMonitoring && didShowPermissionOnboarding {
-                        dayMonitoring.setEnabled(true)
+                    if didShowPermissionOnboarding {
+                        dayMonitoring.setEnabled(authorized && trackingMode == .dayMonitoring)
                     }
+                }
+                .onChange(of: sensorManager.currentSessionId) { _ in
+                    guard sensorManager.isCollectingNow else { return }
+                    stopLockedUntilNextStart = false
+                    isStopFlowActive = false
+                    stopRequestId = UUID()
+                    autoRefreshTask?.cancel()
+                    autoRefreshTask = nil
+                    tripReport = nil
+                    finishStatusText = ""
+                    lastFinishError = nil
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .manualTripAutoFinishDidTrigger)) { note in
                     guard let session = note.userInfo?["session_id"] as? String,
@@ -1575,6 +1553,8 @@ struct ContentView: View {
         }
 
         let stoppedSession = sensorManager.currentSessionId
+        let stoppedTrackingMode = sensorManager.currentTripTrackingMode
+        let stoppedTransportMode = sensorManager.currentTripTransportMode
         let stoppedDevice = sensorManager.deviceIdForDisplay
         let stoppedOwner = sensorManager.currentTripOwnerDriverId
         self.stopTripOwnerDriverId = stoppedOwner
@@ -1605,8 +1585,8 @@ struct ContentView: View {
                 sessionId: stoppedSession,
                 driverId: stoppedOwner,
                 deviceId: stoppedDevice,
-                trackingMode: "single_trip",
-                transportMode: nil,
+                trackingMode: stoppedTrackingMode,
+                transportMode: stoppedTransportMode,
                 clientEndedAt: stoppedAt,
                 tripDurationSec: stoppedDuration,
                 finishReason: stoppedReason,
@@ -1673,7 +1653,9 @@ case .failure(let error):
     // MARK: - Stop flow (Stop → drain → finishTrip) with 5s UX timeout
     private func handleStopPressed(skipHaptics: Bool = false, reason: String = "manual_stop") {
         // Hard guard: if user somehow can tap again, ignore without vibration
-        guard !isStopFlowActive && !stopLockedUntilNextStart else { return }
+        guard sensorManager.isCollectingNow, !sensorManager.isTripTransitioning,
+              !isStopFlowActive && !stopLockedUntilNextStart else { return }
+        dayMonitoring.prepareForManualStop()
         if !skipHaptics {
             // ручной стоп
             lastStopWasAutoFinish = false
@@ -1738,6 +1720,8 @@ case .failure(let error):
 
         // 2) Останавливаем сенсоры + пытаемся дожать ingest очередь (best-effort)
         let stoppedSession = sensorManager.currentSessionId
+        let stoppedTrackingMode = sensorManager.currentTripTrackingMode
+        let stoppedTransportMode = sensorManager.currentTripTransportMode
         let stoppedDevice = sensorManager.deviceIdForDisplay
         let stoppedOwner = sensorManager.currentTripOwnerDriverId
         self.stopTripOwnerDriverId = stoppedOwner
@@ -1770,8 +1754,8 @@ case .failure(let error):
                 sessionId: stoppedSession,
                 driverId: stoppedOwner,
                 deviceId: stoppedDevice,
-                trackingMode: "single_trip",
-                transportMode: nil,
+                trackingMode: stoppedTrackingMode,
+                transportMode: stoppedTransportMode,
                 clientEndedAt: stoppedAt,
                 tripDurationSec: stoppedDuration,
                 finishReason: stoppedReason,

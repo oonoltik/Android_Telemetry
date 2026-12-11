@@ -2143,6 +2143,9 @@ if self.debugPrintsEnabled {
     private var trackingMode: String = "single_trip"      // default
     private var transportMode: String = "unknown"         // default
 
+    var currentTripTrackingMode: String { trackingMode }
+    var currentTripTransportMode: String { transportMode }
+
     func setTripContext(trackingMode: String, transportMode: String? = nil) {
         self.trackingMode = trackingMode
         if let tm = transportMode {

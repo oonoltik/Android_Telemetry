@@ -57,6 +57,16 @@ final class DayMonitoringManager: ObservableObject {
 
     // MARK: - Public API
     private var finishing = false
+    private var awaitingNonAutomotiveAfterManualStop = false
+
+    // Manual STOP must not immediately be undone by the old automotive observation.
+    func prepareForManualStop() {
+        guard isEnabled else { return }
+        awaitingNonAutomotiveAfterManualStop = lastAutomotive != false
+        autoTripSessionId = nil
+        state = .idle
+        resetActivityCandidate()
+    }
     private var activityGeneration = UUID()
     private var activityTimer: Timer?
     private var enabledUptime: TimeInterval = 0
@@ -85,6 +95,7 @@ final class DayMonitoringManager: ObservableObject {
             return
         }
         isEnabled = true
+        awaitingNonAutomotiveAfterManualStop = false
         enabledUptime = ProcessInfo.processInfo.systemUptime
         state = .idle
         lastTripFinishStatus = ""
@@ -146,6 +157,10 @@ final class DayMonitoringManager: ObservableObject {
         if let last = lastActivityStartDate, activity.startDate < last { return }
         lastActivityStartDate = activity.startDate
         lastActivityText = formatActivity(activity)
+        if awaitingNonAutomotiveAfterManualStop {
+            guard !activity.automotive else { return }
+            awaitingNonAutomotiveAfterManualStop = false
+        }
         let automotive = activity.automotive && (state == .inTrip || activity.confidence != .low)
         let now = ProcessInfo.processInfo.systemUptime
         if lastAutomotive != automotive {
@@ -167,6 +182,14 @@ final class DayMonitoringManager: ObservableObject {
            !sensorManager.isCollectingNow || sensorManager.currentSessionId != owned {
             autoTripSessionId = nil
             state = .idle
+        }
+
+        guard !awaitingNonAutomotiveAfterManualStop else { return }
+        if sensorManager.isCollectingNow && !ownsActiveTrip {
+            automotiveUptime = nil
+            nonAutomotiveUptime = nil
+            lastAutomotive = nil
+            return
         }
 
         guard CMMotionActivityManager.authorizationStatus() == .authorized,

@@ -97,6 +97,9 @@ enum LocalizationKey: String {
     case saveFishGame
     case monitoring
     case automaticTripMonitoring
+    case automaticTripsTitle
+    case automaticTripsSubtitle
+    case automaticTripsTransportNote
     case monitoringWaitingForTrip
     case monitoringOff
     case pendingTripFinishes

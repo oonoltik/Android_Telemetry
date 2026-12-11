@@ -2,18 +2,19 @@ import XCTest
 
 final class AutomaticTripControlsTests: XCTestCase {
     @MainActor
-    func testPublicAutomaticModeUsesOnlyModeSelector() {
+    func testManualControlsAndArchivesStayAvailableWithAutomaticTrips() {
         let app = XCUIApplication()
-        // Launch-only preferences, not a bypass of OS permission checks.
         app.launchArguments += ["-didShowPermissionOnboarding", "YES",
                                 "-trackingMode", "day_monitoring",
                                 "-usage_analytics_opt_in_v1", "NO"]
         app.launch()
-        let mode = app.segmentedControls["trip_tracking_mode"]
-        XCTAssertTrue(mode.waitForExistence(timeout: 15), "Public mode selector missing")
-        XCTAssertEqual(mode.buttons.count, 2, "Both tracking modes must remain available")
-        XCTAssertFalse(app.switches["automatic_trip_monitoring"].exists, "Redundant switch must be absent")
+        XCTAssertTrue(app.buttons["manual_trip_start"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["manual_trip_stop"].exists)
+        XCTAssertTrue(app.buttons["trip_archive"].exists)
+        XCTAssertTrue(app.buttons["video_archive"].exists)
+        XCTAssertTrue(app.buttons["video_mode"].exists)
+        XCTAssertFalse(app.segmentedControls["trip_tracking_mode"].exists)
         app.swipeUp()
-        XCTAssertFalse(app.switches["automatic_trip_monitoring"].exists, "Redundant switch must remain absent below fold")
+        XCTAssertTrue(app.switches["automatic_trip_monitoring"].waitForExistence(timeout: 10))
     }
 }

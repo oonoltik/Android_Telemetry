@@ -24,6 +24,7 @@ struct _StartStopControlsView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(!canStart)
+            .accessibilityIdentifier("manual_trip_start")
 
             Button(action: onStop) {
                 Text(stopTitle)
@@ -32,6 +33,7 @@ struct _StartStopControlsView: View {
             }
             .buttonStyle(.bordered)
             .disabled(!canStop)
+            .accessibilityIdentifier("manual_trip_stop")
         }
     }
 }
