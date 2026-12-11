@@ -216,6 +216,8 @@ final class DashcamManager: NSObject, ObservableObject {
     private var backgroundStopStartedAt: Date?
     private var isFinalizingStop = false
     private var shouldStopAfterCurrentSegment = false
+    private var lastQuotaCheckUptime: TimeInterval?
+    private var periodicMaintenanceRunning = false
     private var quotaStopErrorMessage: String?
 
     private var stopProgressTimer: Timer?
@@ -849,7 +851,10 @@ final class DashcamManager: NSObject, ObservableObject {
         do {
             print("[DASHCAM][START] ensure quota")
             Self.__dbg("[DASHCAM][START] ensure quota")
-            try await quotaManager.ensureCanStartRecording()
+            guard try quotaManager.ensureCanStartRecording() else {
+                throw DashcamError.insufficientSpaceForNextSegment
+            }
+            lastQuotaCheckUptime = ProcessInfo.processInfo.systemUptime
             guard captureEpoch == startEpoch, state == .preparing,
                   UIApplication.shared.applicationState == .active else { throw DashcamError.interrupted }
 
@@ -1036,22 +1041,19 @@ final class DashcamManager: NSObject, ObservableObject {
         }
     }
     
-    private func evaluateQuotaForNextSegment() async {
-        guard state == .recording else { return }
-        guard !shouldStopAfterCurrentSegment else { return }
-
+    private func evaluateQuotaForNextSegment(force: Bool = false) {
+        guard state == .recording, !shouldStopAfterCurrentSegment else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, let last = lastQuotaCheckUptime, now - last < 5 { return }
+        lastQuotaCheckUptime = now
         do {
-            let canContinue = try await quotaManager.canContinueRecordingAfterSegmentCommit()
-            if !canContinue {
+            if try !quotaManager.canContinueRecordingAfterSegmentCommit() {
                 shouldStopAfterCurrentSegment = true
                 quotaStopErrorMessage = DashcamError.insufficientSpaceForNextSegment.errorDescription
             }
-        } catch let error as DashcamError {
-            shouldStopAfterCurrentSegment = true
-            quotaStopErrorMessage = error.errorDescription
         } catch {
             shouldStopAfterCurrentSegment = true
-            quotaStopErrorMessage = DashcamError.insufficientSpaceForNextSegment.errorDescription
+            quotaStopErrorMessage = error.localizedDescription
         }
     }
 
@@ -1392,8 +1394,11 @@ final class DashcamManager: NSObject, ObservableObject {
 
             self.checkSegmentRotationIfNeeded()
 
+            guard !self.periodicMaintenanceRunning,
+                  self.crashCoordinator.hasReadyMaintenanceWork() else { return }
+            self.periodicMaintenanceRunning = true
             Task { @MainActor in
-                Self.__dbg("[DASHCAM][TIMER] periodic drain tick")
+                defer { self.periodicMaintenanceRunning = false }
                 await self.crashCoordinator.processTimerReadyCrashClips()
                 await self.crashCoordinator.attemptPendingServerVideoSessionStarts()
                 await self.crashCoordinator.attemptPendingCrashMetadataUpload()
@@ -1416,8 +1421,10 @@ final class DashcamManager: NSObject, ObservableObject {
         guard !isSegmentFinishing else { return }
         guard let segmentStarted = currentSegmentStartedAt else { return }
 
-        Task { @MainActor in
-            await self.evaluateQuotaForNextSegment()
+        evaluateQuotaForNextSegment()
+        if shouldStopAfterCurrentSegment {
+            requestSegmentFinish()
+            return
         }
 
         let maxDuration = max(10, min(120, settingsStore.maxSegmentDurationSeconds))
@@ -1969,10 +1976,13 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
                                           duration: duration, bytes: max(0, size))
                 }
             }
-            await quotaManager.notifySegmentCommitted(sizeBytes: size)
+            if state != .recording {
+                await quotaManager.notifySegmentCommitted(sizeBytes: size)
+            }
             await crashCoordinator.processTimerReadyCrashClips()
 
-            
+            // This callback may have awaited I/O while another video began.
+            guard activeVideoSessionId == sessionIdForSegment else { return }
             if state == .stopping {
                 scheduleCrashUploadDrain(after: 0.5)
                 let trigger = pendingStopTrigger ?? .captureInterrupted
@@ -1994,6 +2004,12 @@ extension DashcamManager: AVCaptureFileOutputRecordingDelegate {
                 return
             }
 
+            evaluateQuotaForNextSegment(force: true)
+            if shouldStopAfterCurrentSegment {
+                lastError = .unknown(quotaStopErrorMessage ?? DashcamError.insufficientSpaceForNextSegment.localizedDescription)
+                await finalizeStoppedSession(trigger: .diskLimit)
+                return
+            }
             scheduleCrashUploadDrain(after: 2.0)
 
             do {

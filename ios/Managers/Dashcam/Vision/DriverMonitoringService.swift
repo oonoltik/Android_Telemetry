@@ -66,15 +66,47 @@ final class DmsActivityGate {
     }
 }
 
+/// Same trailing-frame PERCLOS window as before, with O(1) updates.
+struct DmsClosedEyeWindow {
+    private var values: [Bool]
+    private var next = 0
+    private(set) var count = 0
+    private(set) var closedCount = 0
+
+    init(capacity: Int = 150) {
+        precondition(capacity > 0)
+        values = Array(repeating: false, count: capacity)
+    }
+
+    mutating func append(_ closed: Bool) {
+        if count == values.count {
+            if values[next] { closedCount -= 1 }
+        } else {
+            count += 1
+        }
+        values[next] = closed
+        if closed { closedCount += 1 }
+        next = (next + 1) % values.count
+    }
+
+    var ratio: Double { Double(closedCount) / Double(max(1, count)) }
+
+    mutating func reset() {
+        next = 0
+        count = 0
+        closedCount = 0
+    }
+}
+
 final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     @Published private(set) var eyeOpenScore: CGFloat = 0
-    @Published private(set) var smoothedEyeOpenScore: CGFloat = 0
+    private(set) var smoothedEyeOpenScore: CGFloat = 0
     @Published private(set) var perclos: Double = 0
     @Published private(set) var driverFatigueState: DriverFatigueState = .normal
     
-    @Published private(set) var mouthOpenScore: CGFloat = 0
-    @Published private(set) var isYawning: Bool = false
+    private(set) var mouthOpenScore: CGFloat = 0
+    private(set) var isYawning: Bool = false
     @Published private(set) var fatigueScore: Double = 0
 
     @MainActor private(set) lazy var usage = DmsUsageTracker()
@@ -85,6 +117,17 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     private let faceRequest = VNDetectFaceLandmarksRequest()
     @MainActor private(set) var monitoringVideoID: String?
     @MainActor private var activeUtteranceID: ObjectIdentifier?
+    @MainActor private var lastNumericPublicationAt: TimeInterval?
+
+    @MainActor
+    private func publishNumericDisplay(at frameAt: TimeInterval, eye: CGFloat? = nil,
+                                       ratio: Double, score: Double? = nil) {
+        if let last = lastNumericPublicationAt, frameAt - last < 0.2 { return }
+        lastNumericPublicationAt = frameAt
+        if let eye, eyeOpenScore != eye { eyeOpenScore = eye }
+        if perclos != ratio { perclos = ratio }
+        if let score, fatigueScore != score { fatigueScore = score }
+    }
 
     @MainActor
     func beginMonitoring(video: String, trip: String?) {
@@ -129,8 +172,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
     private var calibratedOpenEye: CGFloat?
     private var calibrationSamples: [CGFloat] = []
 
-    private var eyeClosedWindow: [Bool] = []
-    private let windowSize = 150
+    private var eyeClosedWindow = DmsClosedEyeWindow()
     
     private var smoothedMouthOpenScore: CGFloat = 0
     private var yawnFrames = 0
@@ -603,10 +645,9 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         guard let openEye = calibratedOpenEye else {
             DispatchQueue.main.async {
                 guard self.activityGate.accepts(frameAt: frameAt) else { return }
-                self.eyeOpenScore = rawScore
                 self.smoothedEyeOpenScore = smoothedScore
-                self.perclos = 0
-                self.driverFatigueState = .normal
+                self.publishNumericDisplay(at: frameAt, eye: rawScore, ratio: 0)
+                if self.driverFatigueState != .normal { self.driverFatigueState = .normal }
                 self.usage.frame(at: frameAt, face: true)
             }
 
@@ -680,12 +721,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         }
 
         eyeClosedWindow.append(effectiveEyesClosed)
-        if eyeClosedWindow.count > windowSize {
-            eyeClosedWindow.removeFirst()
-        }
-
-        let closedCount = eyeClosedWindow.filter { $0 }.count
-        let ratio = Double(closedCount) / Double(max(eyeClosedWindow.count, 1))
+        let ratio = eyeClosedWindow.ratio
 
         let measuredState: DriverFatigueState
 
@@ -757,13 +793,10 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
             self.usage.frame(at: frameAt, face: true, active: observedDetectors)
             let previousState = self.driverFatigueState
 
-            self.eyeOpenScore = rawScore
             self.smoothedEyeOpenScore = smoothedScore
-            self.perclos = ratio
-            
             self.mouthOpenScore = mouthOpenScore
             self.isYawning = yawningDetected
-            self.fatigueScore = self.calculateFatigueScore(
+            let score = self.calculateFatigueScore(
                 perclos: ratio,
                 microsleepActive: self.microsleepActive,
                 isDrowsy: headPoseState.isDrowsy,
@@ -771,8 +804,9 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
                 isYawning: yawningDetected
             )
             
-            self.driverFatigueState = stableState
-            
+            self.publishNumericDisplay(at: frameAt, eye: rawScore, ratio: ratio, score: score)
+            if self.driverFatigueState != stableState { self.driverFatigueState = stableState }
+
             if stableState == .distracted {
                 if headPoseState.direction != .none &&
                    headPoseState.direction != self.lastSpokenHeadTurnDirection {
@@ -1046,13 +1080,7 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         recoveringFromMicrosleep = false
 
         eyeClosedWindow.append(false)
-        if eyeClosedWindow.count > windowSize {
-            eyeClosedWindow.removeFirst()
-        }
-
-        let ratio = eyeClosedWindow.isEmpty
-            ? 0
-            : Double(eyeClosedWindow.filter { $0 }.count) / Double(eyeClosedWindow.count)
+        let ratio = eyeClosedWindow.ratio
 
         let noFaceDistracted = faceMissingFrames >= faceMissingFramesThreshold
 
@@ -1069,15 +1097,15 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
             self.usage.frame(at: frameAt, face: false)
             let previousState = self.driverFatigueState
 
-            self.perclos = ratio
-            self.driverFatigueState = stableState
-            self.fatigueScore = self.calculateFatigueScore(
+            if self.driverFatigueState != stableState { self.driverFatigueState = stableState }
+            let score = self.calculateFatigueScore(
                 perclos: ratio,
                 microsleepActive: false,
                 isDrowsy: false,
                 isDistracted: stableState == .distracted,
                 isYawning: self.isYawning
             )
+            self.publishNumericDisplay(at: frameAt, ratio: ratio, score: score)
 
             if noFaceDistracted && !self.faceLostAlertActive {
                 self.faceLostAlertActive = true
@@ -1179,7 +1207,8 @@ final class DriverMonitoringService: NSObject, ObservableObject, AVSpeechSynthes
         calibratedOpenEye = nil
         calibrationSamples.removeAll()
 
-        eyeClosedWindow.removeAll()
+        eyeClosedWindow.reset()
+        lastNumericPublicationAt = nil
         
         smoothedMouthOpenScore = 0
         yawnFrames = 0

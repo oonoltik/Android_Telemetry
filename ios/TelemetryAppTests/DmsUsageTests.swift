@@ -2,6 +2,28 @@ import XCTest
 @testable import TelemetryApp
 @MainActor
 final class DmsUsageTests: XCTestCase {
+    func testClosedEyeRingMatchesOriginal150FrameWindow() {
+        var ring = DmsClosedEyeWindow()
+        var reference: [Bool] = []
+        for i in 0..<3000 {
+            let closed = (i % 37 < 12) || (i % 89 > 80)
+            reference.append(closed)
+            if reference.count > 150 { reference.removeFirst() }
+            ring.append(closed)
+            XCTAssertEqual(ring.count, reference.count)
+            XCTAssertEqual(ring.closedCount, reference.filter { $0 }.count)
+            XCTAssertEqual(ring.ratio, Double(reference.filter { $0 }.count) / Double(reference.count))
+        }
+        ring.reset()
+        XCTAssertEqual(ring.count, 0)
+        XCTAssertEqual(ring.ratio, 0)
+        for i in 0..<200 {
+            ring.append(i % 2 == 0)
+        }
+        XCTAssertEqual(ring.count, 150)
+        XCTAssertEqual(ring.closedCount, 75)
+    }
+
     func testActivityGateRejectsLateFramesAcrossStopsAndRestarts() {
         let gate = DmsActivityGate()
         XCTAssertFalse(gate.observe(frameAt: 1))

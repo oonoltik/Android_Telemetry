@@ -17,45 +17,28 @@ final class StorageQuotaManager {
 //        settingsStore.storageQuotaBytes
 //    }
     
-    private func cleanupArchiveIfNeeded() throws {
+    /// Reuse the initial size scan unless cleanup actually changed the archive.
+    private func usageAfterCleanup() throws -> Int64 {
         let totalBytes = try archiveStore.totalArchiveUsageBytes()
-
-        guard totalBytes > maxArchiveBytes else {
-            return
-        }
-
+        guard totalBytes > maxArchiveBytes else { return totalBytes }
         let bytesToFree = totalBytes - maxArchiveBytes
         let idsToDelete = try archiveStore.oldestDeletableNormalSegmentIds(limitBytesToFree: bytesToFree)
-
-        guard !idsToDelete.isEmpty else {
-            return
-        }
-
+        guard !idsToDelete.isEmpty else { return totalBytes }
         try archiveStore.deleteArchiveItems(ids: idsToDelete)
+        return try archiveStore.totalArchiveUsageBytes()
     }
 
-    /// Можно ли вообще стартовать новую запись:
-    /// в архиве должен быть запас под хотя бы один новый сегмент.
     func ensureCanStartRecording() throws -> Bool {
-        try cleanupArchiveIfNeeded()
-
-        let totalBytes = try archiveStore.totalArchiveUsageBytes()
-        return totalBytes < maxArchiveBytes
+        try usageAfterCleanup() < maxArchiveBytes
     }
 
-    /// Вызывается после фиксации сегмента.
-    /// Возвращает true, если можно стартовать следующий сегмент.
     func canContinueRecordingAfterSegmentCommit() throws -> Bool {
-        try cleanupArchiveIfNeeded()
-
-        let totalBytes = try archiveStore.totalArchiveUsageBytes()
-        return totalBytes < maxArchiveBytes
+        try usageAfterCleanup() < maxArchiveBytes
     }
 
-    /// Поддержка старого вызова
     func notifySegmentCommitted(sizeBytes: Int64) async {
         _ = sizeBytes
-        try? cleanupArchiveIfNeeded()
+        _ = try? usageAfterCleanup()
     }
 
 //    private func cleanupIfNeeded(requiredHeadroomBytes: Int64) throws {

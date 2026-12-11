@@ -387,6 +387,20 @@ final class CrashClipCoordinator {
         return true
     }
 
+    /// Do not schedule work or write logs every second for empty/backoff queues.
+    func hasReadyMaintenanceWork(at now: Date = Date()) -> Bool {
+        pendingCrashClips.contains {
+            $0.isReadyByTimer && !$0.isCompleted && !$0.isFinalizing &&
+                ($0.nextFinalizeAttemptAt == nil || $0.nextFinalizeAttemptAt! <= now)
+        } || pendingServerVideoSessionStarts.contains {
+            !$0.isInFlight && $0.nextRetryAt <= now
+        } || (!isDrainingMetadataQueue && pendingCrashMetadataQueue.contains {
+            !$0.isInFlight && $0.nextRetryAt <= now
+        }) || (!isDrainingVideoQueue && pendingCrashVideoUploadQueue.contains {
+            !$0.isInFlight && $0.nextRetryAt <= now
+        })
+    }
+
     func processTimerReadyCrashClips() async {
         let now = Date()
 
