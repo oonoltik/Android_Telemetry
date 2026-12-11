@@ -1,5 +1,21 @@
 import Foundation
 
+/// Presentation is a one-time event per trip, not a side effect of refreshing data.
+struct TripReportPresentation {
+    private(set) var lastPresentedSession: String?
+    var isPresented = false
+
+    mutating func presentOnce(sessionID: String) {
+        guard lastPresentedSession != sessionID else { return }
+        lastPresentedSession = sessionID
+        isPresented = true
+    }
+
+    mutating func dismiss() {
+        isPresented = false
+    }
+}
+
 struct TripReport: Codable, Identifiable {
     
     // === Local-only state (not part of server JSON) ===

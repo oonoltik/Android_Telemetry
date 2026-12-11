@@ -55,6 +55,7 @@ struct ContentView: View {
 
     // === Trip report ===
     @State private var tripReport: TripReport?
+    @State private var reportPresentation = TripReportPresentation()
     
     @State private var homeMetrics: DriverHomeResponse?
     @State private var homeMetricsError: String? = nil
@@ -65,8 +66,6 @@ struct ContentView: View {
     @State private var stopCreatedBatches: Int = 0
     @State private var stopDeliveredBatches: Int = 0
 
-    // === Auto-refresh report while completeness < 100% ===
-    @State private var autoRefreshTask: Task<Void, Never>? = nil
 
 
     // === Stop / Finish UX ===
@@ -247,6 +246,7 @@ struct ContentView: View {
         homeMetricsError = nil
         isLoadingHomeMetrics = false
 
+        reportPresentation.dismiss()
         tripReport = nil
         finishStatusText = ""
         lastFinishError = nil
@@ -257,8 +257,6 @@ struct ContentView: View {
         stopCreatedBatches = 0
         stopDeliveredBatches = 0
 
-        autoRefreshTask?.cancel()
-        autoRefreshTask = nil
 
         stopLockedUntilNextStart = false
         isStopFlowActive = false
@@ -595,10 +593,9 @@ struct ContentView: View {
                                 lastFinishError = nil
                                 lastFinishReason = ""
                                 lastFinishWasAuto = false
+                                reportPresentation.dismiss()
                                 tripReport = nil
 
-                                autoRefreshTask?.cancel()
-                                autoRefreshTask = nil
                                 stopSessionIdForReport = ""
                                 stopCreatedBatches = 0
                                 stopDeliveredBatches = 0
@@ -1153,8 +1150,7 @@ struct ContentView: View {
                     stopLockedUntilNextStart = false
                     isStopFlowActive = false
                     stopRequestId = UUID()
-                    autoRefreshTask?.cancel()
-                    autoRefreshTask = nil
+                    reportPresentation.dismiss()
                     tripReport = nil
                     finishStatusText = ""
                     lastFinishError = nil
@@ -1222,7 +1218,11 @@ struct ContentView: View {
                     .environmentObject(languageManager)
                 }
                 
-                .sheet(item: $tripReport, content: tripReportSheet)
+                .sheet(isPresented: $reportPresentation.isPresented) {
+                    if let report = tripReport {
+                        tripReportSheet(report: report)
+                    }
+                }
                 
                 .navigationDestination(isPresented: $showingTripsArchiveFromDots) {
                     TripsArchiveView()
@@ -1337,9 +1337,25 @@ struct ContentView: View {
                         }
                     }
 
+                    try Task.checkCancellation()
+                    guard latestReport.session_id == report.session_id,
+                          latestReport.device_id == report.device_id,
+                          latestReport.driver_id == report.driver_id else {
+                        return nil
+                    }
                     let stats = NetworkManager.shared.getDeliveryStats(sessionId: report.session_id)
                     let delivered = stats.euBatches + stats.ruBatches
                     let created = max(stopCreatedBatches, delivered)
+
+                    // Update the cached report only. Never change presentation on refresh.
+                    await MainActor.run {
+                        guard !Task.isCancelled,
+                              self.tripReport?.session_id == report.session_id,
+                              self.reportPresentation.isPresented else { return }
+                        self.tripReport = latestReport
+                        self.stopDeliveredBatches = delivered
+                        self.saveTripReportToDisk(latestReport)
+                    }
 
                     return TripReportRefreshPayload(
                         report: latestReport,
@@ -1517,6 +1533,7 @@ struct ContentView: View {
         let reqId = UUID()
         stopRequestId = reqId
 
+        reportPresentation.dismiss()
         tripReport = nil
         lastFinishError = nil
         finishStatusText = lastStopWasAutoFinish ? autoFinishSearchingMessage : searchingServerMessage
@@ -1526,8 +1543,6 @@ struct ContentView: View {
         let stats = NetworkManager.shared.getDeliveryStats(sessionId: sensorManager.currentSessionId)
         stopDeliveredBatches = stats.euBatches + stats.ruBatches
 
-        autoRefreshTask?.cancel()
-        autoRefreshTask = nil
 
         let t0 = Date()
         self.stopT0 = t0
@@ -1617,6 +1632,7 @@ case .failure(let error):
                         // На авто лучше без дополнительной вибрации (можно оставить success если хочешь)
                         saveTripReportToDisk(report)
                         self.tripReport = report
+                        self.reportPresentation.presentOnce(sessionID: report.session_id)
                         Task { @MainActor in
                             await dashcamManager.restoreImplicitTripAfterManualTripStopIfNeeded()
                         }
@@ -1679,6 +1695,7 @@ case .failure(let error):
         stopRequestId = reqId
 
         // Сбрасываем показ отчёта/ошибок от предыдущей поездки
+        reportPresentation.dismiss()
         tripReport = nil
         lastFinishError = nil
         finishStatusText = t(.tripFinishingGettingReport)
@@ -1690,8 +1707,6 @@ case .failure(let error):
         stopDeliveredBatches = stats.euBatches + stats.ruBatches
 
         // cancel previous auto-refresh (if any)
-        autoRefreshTask?.cancel()
-        autoRefreshTask = nil
 
         
         let t0 = Date()
@@ -1786,6 +1801,7 @@ case .failure(let error):
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
                         saveTripReportToDisk(report)
                         self.tripReport = report
+                        self.reportPresentation.presentOnce(sessionID: report.session_id)
                         Task { @MainActor in
                             await dashcamManager.restoreImplicitTripAfterManualTripStopIfNeeded()
                         }
@@ -1809,49 +1825,6 @@ case .failure(let error):
                             self.finishStatusText = ""
                         }
                         self.isStopFlowActive = false
-
-                        // Auto-refresh report while completeness < 100%
-                        let localReqId = reqId
-                        autoRefreshTask?.cancel()
-                        autoRefreshTask = Task {
-                            while !Task.isCancelled {
-                                // stop if a new Stop operation started
-                                if self.stopRequestId != localReqId { return }
-
-                                let created = self.stopCreatedBatches
-
-                                let stats = NetworkManager.shared.getDeliveryStats(
-                                    sessionId: self.stopSessionIdForReport
-                                )
-                                let delivered = stats.euBatches + stats.ruBatches
-                                
-                                // If complete, stop polling
-                                if created > 0, delivered >= created, let report = self.tripReport,
-                                   report.local_status == .ready,
-                                   TripCompletionPolicy.reportComplete(expected: created,
-                                       received: report.batches_count, missing: report.batches_missing_count,
-                                       maxSeq: report.batch_seq_max) {
-                                    return
-                                }
-
-                                // Poll interval
-                                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                                guard !Task.isCancelled, self.stopRequestId == localReqId else { return }
-
-                                NetworkManager.shared.fetchTripReport(
-                                    deviceId: sensorManager.deviceIdForDisplay,
-                                    sessionId: self.stopSessionIdForReport,
-                                    driverId: self.stopTripOwnerDriverId
-                                ) { result in
-                                    guard self.stopRequestId == localReqId else { return }
-                                    if case .success(let updated) = result {
-                                        DispatchQueue.main.async {
-                                            self.tripReport = updated
-                                        }
-                                    }
-                                }
-                            }
-                        }
 
                     case .failure(let error):
                         UINotificationFeedbackGenerator().notificationOccurred(.warning)

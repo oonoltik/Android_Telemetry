@@ -22,6 +22,19 @@ final class TripEndReasonTests: XCTestCase {
         XCTAssertEqual(AutoTripActivityTiming.startCredit(age: .infinity, enabledFor: 30), 0)
     }
 
+    func testTripReportCannotReopenAfterDismissalOnSameSession() {
+        var presentation = TripReportPresentation()
+        presentation.presentOnce(sessionID: "trip-1")
+        XCTAssertTrue(presentation.isPresented)
+        presentation.dismiss()
+        for _ in 0..<3 {
+            presentation.presentOnce(sessionID: "trip-1")
+            XCTAssertFalse(presentation.isPresented)
+        }
+        presentation.presentOnce(sessionID: "trip-2")
+        XCTAssertTrue(presentation.isPresented)
+    }
+
     func testCanonicalVocabulary() {
         for reason in TripEndReason.allCases {
             XCTAssertEqual(TripEndReason.canonical(reason.rawValue), reason.rawValue)

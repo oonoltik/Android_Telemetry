@@ -458,13 +458,15 @@ private extension TripReportView {
         guard shouldKeepRefreshing else { return }
         guard let refreshPayload else { return }
 
-        while true {
+        while !Task.isCancelled {
             let shouldContinue = await MainActor.run { shouldKeepRefreshing }
             guard shouldContinue else { break }
 
             do {
                 if let payload = try await refreshPayload() {
+                    try Task.checkCancellation()
                     await MainActor.run {
+                        guard !Task.isCancelled else { return }
                         currentReport = payload.report
                         currentCreatedBatches = max(currentCreatedBatches, payload.createdBatches)
                         currentDeliveredBatches = payload.deliveredBatches
@@ -472,9 +474,11 @@ private extension TripReportView {
                     }
                 }
             } catch {
-                // Тихо продолжаем: это фоновое автообновление экрана, не ломаем UI
+                if Task.isCancelled { return }
+                // Retry a transient fetch error only while the report is visible.
             }
 
+            guard !Task.isCancelled else { return }
             let shouldContinueAfterUpdate = await MainActor.run { shouldKeepRefreshing }
             guard shouldContinueAfterUpdate else { break }
 
@@ -482,7 +486,8 @@ private extension TripReportView {
                 refreshIteration < 10 ? 2_000_000_000 : 5_000_000_000
             }
 
-            try? await Task.sleep(nanoseconds: delayNs)
+            do { try await Task.sleep(nanoseconds: delayNs) }
+            catch { return }
         }
     }
 }
