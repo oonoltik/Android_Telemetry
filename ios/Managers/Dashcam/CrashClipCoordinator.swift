@@ -110,6 +110,155 @@ final class CrashClipCoordinator {
     private var pendingServerVideoSessionStarts: [PendingServerVideoSessionStart] = []
     private var confirmedServerVideoSessionIds: Set<String> = []
 
+    // Start and stop are idempotent on the server. Camera-log is append-only:
+    // persist the attempt before sending it, and retain an uncertain outcome
+    // instead of blindly resending and creating duplicate camera logs.
+    struct PendingServerVideoSessionEnd: Codable {
+        let request: VideoSessionStopRequest
+        let cameraLog: DashcamCameraLogRequest?
+        var stopConfirmed = false
+        var logAttempted = false
+        var retryCount = 0
+        var nextRetryAt = Date()
+
+        var needsDelivery: Bool { !stopConfirmed || (cameraLog != nil && !logAttempted) }
+    }
+
+    private var pendingServerVideoSessionEnds: [PendingServerVideoSessionEnd] = []
+    private var serverRetryTask: Task<Void, Never>?
+    private var isDrainingServerSessions = false
+    private var serverNetworkObserver: AnyCancellable?
+
+    private var pendingServerEndsURL: URL {
+        pendingServerSessionsURL.deletingLastPathComponent().appendingPathComponent("pending_server_session_ends_v1.json")
+    }
+
+    @discardableResult
+    private func persistServerEnds() -> Bool {
+        do {
+            try JSONEncoder().encode(pendingServerVideoSessionEnds).write(to: pendingServerEndsURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch {
+            log("Server video stop persistence failed")
+            return false
+        }
+    }
+
+    private func restoreServerEnds() {
+        do {
+            let data = try Data(contentsOf: pendingServerEndsURL)
+            pendingServerVideoSessionEnds = try JSONDecoder().decode([PendingServerVideoSessionEnd].self, from: data)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return
+        } catch {
+            log("Server video stop restore deferred")
+        }
+    }
+
+    func enqueueServerVideoEnd(_ request: VideoSessionStopRequest, cameraLog: DashcamCameraLogRequest?) {
+        guard !pendingServerVideoSessionEnds.contains(where: { $0.request.video_session_id == request.video_session_id }) else { return }
+        guard isServerVideoSessionConfirmed(request.video_session_id) ||
+              pendingServerVideoSessionStarts.contains(where: { $0.localVideoSessionId == request.video_session_id }) else { return }
+        pendingServerVideoSessionEnds.append(PendingServerVideoSessionEnd(request: request, cameraLog: cameraLog))
+        persistServerEnds()
+        scheduleServerSessionRetry()
+    }
+
+    // Migrate only known closed sessions with a surviving start request.
+    // The historical camera log cannot be reconstructed from missing samples.
+    private func recoverClosedPendingStarts() {
+        for start in pendingServerVideoSessionStarts {
+            guard let record = try? archiveStore.closedVideoSession(id: start.localVideoSessionId),
+                  let endedAt = record.endedAt, let reason = record.stopReason else { continue }
+            enqueueServerVideoEnd(VideoSessionStopRequest(video_session_id: record.id,
+                ended_at: ISO8601DateFormatter().string(from: endedAt), stop_reason: reason.rawValue,
+                final_linked_trip_session_id: record.finalLinkedTripSessionId,
+                segments_count: nil, total_size_bytes: nil, device_id: start.deviceId), cameraLog: nil)
+        }
+    }
+
+    private func scheduleServerSessionRetry() {
+        guard !isDrainingServerSessions else { return }
+        serverRetryTask?.cancel()
+        serverRetryTask = nil
+        let startDates = pendingServerVideoSessionStarts.filter { !$0.isInFlight }.map(\.nextRetryAt)
+        let endDates = pendingServerVideoSessionEnds.filter {
+            $0.needsDelivery && isServerVideoSessionConfirmed($0.request.video_session_id)
+        }.map(\.nextRetryAt)
+        guard let next = (startDates + endDates).min() else { return }
+        let delay = max(0.2, min(300, next.timeIntervalSinceNow))
+        serverRetryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.serverRetryTask = nil
+            await self.attemptPendingServerVideoSessionStarts()
+        }
+    }
+
+    func wakeServerVideoDelivery() {
+        // Reset backoff when a connection returns or the user foregrounds.
+        for i in pendingServerVideoSessionStarts.indices where !pendingServerVideoSessionStarts[i].isInFlight {
+            pendingServerVideoSessionStarts[i].nextRetryAt = Date()
+        }
+        for i in pendingServerVideoSessionEnds.indices where pendingServerVideoSessionEnds[i].needsDelivery {
+            pendingServerVideoSessionEnds[i].nextRetryAt = Date()
+        }
+        scheduleServerSessionRetry()
+    }
+
+    private func attemptPendingServerVideoSessionEnds() async {
+        let ids = pendingServerVideoSessionEnds.filter {
+            $0.needsDelivery && $0.nextRetryAt <= Date() && isServerVideoSessionConfirmed($0.request.video_session_id)
+        }.map { $0.request.video_session_id }
+        for id in ids {
+            guard let i = pendingServerVideoSessionEnds.firstIndex(where: { $0.request.video_session_id == id }) else { continue }
+            let item = pendingServerVideoSessionEnds[i]
+            guard persistServerEnds() else {
+                pendingServerVideoSessionEnds[i].nextRetryAt = Date().addingTimeInterval(30)
+                continue
+            }
+            if !item.stopConfirmed {
+                do {
+                    try await networkManager.stopVideoSession(item.request)
+                    guard let idx = pendingServerVideoSessionEnds.firstIndex(where: { $0.request.video_session_id == id }) else { continue }
+                    pendingServerVideoSessionEnds[idx].stopConfirmed = true
+                    if !persistServerEnds() {
+                        pendingServerVideoSessionEnds[idx].stopConfirmed = false
+                        pendingServerVideoSessionEnds[idx].nextRetryAt = Date().addingTimeInterval(30)
+                        continue
+                    }
+                    log("Server video session stop confirmed: \(id)")
+                } catch {
+                    if let idx = pendingServerVideoSessionEnds.firstIndex(where: { $0.request.video_session_id == id }) {
+                        pendingServerVideoSessionEnds[idx].retryCount += 1
+                        pendingServerVideoSessionEnds[idx].nextRetryAt = nextRetryDate(forAttempt: pendingServerVideoSessionEnds[idx].retryCount, maxDelay: 300)
+                        persistServerEnds()
+                    }
+                    continue
+                }
+            }
+            guard let idx = pendingServerVideoSessionEnds.firstIndex(where: { $0.request.video_session_id == id }) else { continue }
+            if let cameraLog = pendingServerVideoSessionEnds[idx].cameraLog {
+                guard !pendingServerVideoSessionEnds[idx].logAttempted else { continue }
+                pendingServerVideoSessionEnds[idx].logAttempted = true
+                guard persistServerEnds() else {
+                    pendingServerVideoSessionEnds[idx].logAttempted = false
+                    pendingServerVideoSessionEnds[idx].nextRetryAt = Date().addingTimeInterval(30)
+                    continue
+                }
+                do { try await networkManager.postDashcamCameraLog(cameraLog) }
+                catch {
+                    log("Camera log outcome uncertain; retained for reconciliation, not blindly retried")
+                    continue
+                }
+            }
+            pendingServerVideoSessionEnds.removeAll { $0.request.video_session_id == id }
+            persistServerEnds()
+        }
+    }
+
    
     
     private var pendingServerSessionsURL: URL {
@@ -163,19 +312,21 @@ final class CrashClipCoordinator {
         self.currentVideoSessionIdProvider = currentVideoSessionIdProvider
         self.requestSegmentFinishForCrash = requestSegmentFinishForCrash
         
-#if DEBUG
-        clearAllCrashPersistence()
-#endif
-
     restorePendingCrashMetadataQueue()
     restorePendingCrashVideoUploadQueue()
     restorePendingServerVideoSessionStarts()
     restoreConfirmedServerVideoSessionIds()
+    restoreServerEnds()
+    recoverClosedPendingStarts()
 
     }
 
     func attach() {
         log("Attach crash coordinator")
+        serverNetworkObserver = NotificationCenter.default.publisher(for: .telemetryNetworkRestored)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.wakeServerVideoDelivery() }
+            }
 
         cancellable = sensorManager.crashEventPublisher
             .sink { [weak self] event in
@@ -679,6 +830,12 @@ final class CrashClipCoordinator {
     }
     
     func attemptPendingServerVideoSessionStarts() async {
+        guard !isDrainingServerSessions else { return }
+        isDrainingServerSessions = true
+        defer {
+            isDrainingServerSessions = false
+            scheduleServerSessionRetry()
+        }
         let now = Date()
 
         for item in pendingServerVideoSessionStarts {
@@ -697,7 +854,11 @@ final class CrashClipCoordinator {
             }
 
             pendingServerVideoSessionStarts[idx].isInFlight = true
-            persistPendingServerVideoSessionStarts()
+            guard persistPendingServerVideoSessionStarts() else {
+                pendingServerVideoSessionStarts[idx].isInFlight = false
+                pendingServerVideoSessionStarts[idx].nextRetryAt = Date().addingTimeInterval(30)
+                continue
+            }
 
             do {
                 log("Attempting server video session start retries, queue count = \(pendingServerVideoSessionStarts.count)")
@@ -719,7 +880,7 @@ final class CrashClipCoordinator {
                     )
                 )
 
-                markServerVideoSessionConfirmed(localVideoSessionId: item.localVideoSessionId)
+                guard markServerVideoSessionConfirmed(localVideoSessionId: item.localVideoSessionId) else { continue }
                 log("Session retry SUCCESS localVideoSessionId=\(item.localVideoSessionId)")
                 await attemptPendingCrashMetadataUpload()
                 await attemptPendingCrashVideoUploads()
@@ -743,6 +904,7 @@ final class CrashClipCoordinator {
                 persistPendingServerVideoSessionStarts()
             }
         }
+        await attemptPendingServerVideoSessionEnds()
     }
 
     private func shouldDropCrashByCooldown(_ date: Date) -> Bool {
@@ -1149,13 +1311,16 @@ final class CrashClipCoordinator {
         }
     }
     
-    private func persistPendingServerVideoSessionStarts() {
+    @discardableResult
+    private func persistPendingServerVideoSessionStarts() -> Bool {
         do {
             let data = try JSONEncoder().encode(pendingServerVideoSessionStarts)
-            try data.write(to: pendingServerSessionsURL, options: .atomic)
+            try data.write(to: pendingServerSessionsURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             log("Persisted server video session starts, count = \(pendingServerVideoSessionStarts.count)")
+            return true
         } catch {
             log("Failed to persist server video session starts: \(error)")
+            return false
         }
     }
 
@@ -1182,13 +1347,16 @@ final class CrashClipCoordinator {
             log("Failed to decode pending server video session starts: \(error)")
         }
     }
-    private func persistConfirmedServerVideoSessionIds() {
+    @discardableResult
+    private func persistConfirmedServerVideoSessionIds() -> Bool {
         do {
             let data = try JSONEncoder().encode(Array(confirmedServerVideoSessionIds))
-            try data.write(to: confirmedServerSessionsURL, options: .atomic)
+            try data.write(to: confirmedServerSessionsURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             log("Persisted confirmed server video session ids, count = \(confirmedServerVideoSessionIds.count)")
+            return true
         } catch {
             log("Failed to persist confirmed server video session ids: \(error)")
+            return false
         }
     }
 
@@ -1245,17 +1413,27 @@ final class CrashClipCoordinator {
         )
 
         persistPendingServerVideoSessionStarts()
+        scheduleServerSessionRetry()
         log("Server video session pending: \(localVideoSessionId)")
         log("Server video session pending details trip=\(tripSessionId ?? "nil") driver=\(driverId) device=\(deviceId)")
     }
 
-    func markServerVideoSessionConfirmed(localVideoSessionId: String) {
+    @discardableResult
+    func markServerVideoSessionConfirmed(localVideoSessionId: String) -> Bool {
+        let wasConfirmed = confirmedServerVideoSessionIds.contains(localVideoSessionId)
         confirmedServerVideoSessionIds.insert(localVideoSessionId)
-        
+        guard persistConfirmedServerVideoSessionIds() else {
+            if !wasConfirmed { confirmedServerVideoSessionIds.remove(localVideoSessionId) }
+            if let idx = pendingServerVideoSessionStarts.firstIndex(where: { $0.localVideoSessionId == localVideoSessionId }) {
+                pendingServerVideoSessionStarts[idx].isInFlight = false
+                pendingServerVideoSessionStarts[idx].nextRetryAt = Date().addingTimeInterval(30)
+            }
+            return false
+        }
         pendingServerVideoSessionStarts.removeAll { $0.localVideoSessionId == localVideoSessionId }
-        persistConfirmedServerVideoSessionIds()
         persistPendingServerVideoSessionStarts()
         log("Server video session confirmed: \(localVideoSessionId)")
+        return true
     }
 
     func isServerVideoSessionConfirmed(_ localVideoSessionId: String) -> Bool {
@@ -1277,6 +1455,10 @@ final class CrashClipCoordinator {
         try? fm.removeItem(at: videoUploadQueueFileURL)
         try? fm.removeItem(at: pendingServerSessionsURL)
         try? fm.removeItem(at: confirmedServerSessionsURL)
+        try? fm.removeItem(at: pendingServerEndsURL)
+        serverRetryTask?.cancel()
+        serverRetryTask = nil
+        pendingServerVideoSessionEnds = []
 
         // 2. Очищаем in-memory
         pendingCrashMetadataQueue = []

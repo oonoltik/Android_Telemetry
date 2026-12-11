@@ -8,6 +8,127 @@ import Network
 import UIKit
 
 
+
+// Per-trip durable checkpoint. The ingest file is written first; its header
+// repairs the checkpoint on cold launch if the process died between writes.
+// Only batches that reached durable storage (or a server ACK) advance it.
+final class ActiveTripRecoveryJournal {
+    struct Entry: Codable {
+        let startedAt: Date
+        var lastDurableAt: Date
+        var batchCount: Int
+        var finish: PendingTripFinish
+        var hasFinalSnapshot: Bool
+    }
+
+    private let directory: URL
+    private let lock = NSLock()
+    private var currentProcessTrips = Set<String>()
+
+    init(directory: URL) { self.directory = directory }
+
+    private func url(_ id: String) throws -> URL {
+        guard UUID(uuidString: id) != nil else { throw URLError(.badURL) }
+        return directory.appendingPathComponent(id + ".json")
+    }
+
+    private func load(_ id: String) throws -> Entry? {
+        let path = try url(id)
+        do {
+            return try JSONDecoder().decode(Entry.self, from: Data(contentsOf: path))
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+            error.code == NSFileReadNoSuchFileError {
+            return nil
+        }
+    }
+
+    private func write(_ value: Entry) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(value).write(to: url(value.finish.session_id),
+            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    func begin(_ finish: PendingTripFinish, startedAt: Date) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard !finish.driver_id.isEmpty, !finish.device_id.isEmpty else { throw URLError(.userAuthenticationRequired) }
+        guard try load(finish.session_id) == nil else { throw URLError(.cannotCreateFile) }
+        try write(Entry(startedAt: startedAt, lastDurableAt: startedAt,
+                        batchCount: 0, finish: finish, hasFinalSnapshot: false))
+        currentProcessTrips.insert(finish.session_id)
+    }
+
+    func noteBatch(sessionID: String, sequence: Int, durableAt: Date) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard UUID(uuidString: sessionID) != nil, sequence >= 0, sequence < Int.max,
+              var entry = try load(sessionID) else { return }
+        let count = max(entry.batchCount, sequence + 1)
+        let at = max(entry.lastDurableAt, durableAt)
+        guard count != entry.batchCount || at != entry.lastDurableAt else { return }
+        entry.batchCount = count
+        entry.lastDurableAt = at
+        if entry.hasFinalSnapshot {
+            entry.finish.expected_batches_count = max(entry.finish.expected_batches_count ?? 0, count)
+        }
+        try write(entry)
+    }
+
+    @discardableResult
+    func saveFinal(_ finish: PendingTripFinish) throws -> PendingTripFinish {
+        lock.lock(); defer { lock.unlock() }
+        guard UUID(uuidString: finish.session_id) != nil, var entry = try load(finish.session_id) else { return finish }
+        // Never reduce the expected count below the durable sequence high-water mark.
+        var snapshot = finish
+        snapshot.expected_batches_count = max(entry.batchCount, finish.expected_batches_count ?? 0,
+                                               entry.finish.expected_batches_count ?? 0)
+        entry.finish = snapshot
+        entry.hasFinalSnapshot = true
+        try write(entry)
+        return snapshot
+    }
+
+    func interruptedFinishes() throws -> [PendingTripFinish] {
+        lock.lock(); defer { lock.unlock() }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var result: [PendingTripFinish] = []
+        for path in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where path.pathExtension == "json" {
+            let id = path.deletingPathExtension().lastPathComponent
+            guard !currentProcessTrips.contains(id), let entry = try load(id),
+                  entry.finish.session_id == id, entry.batchCount > 0 else { continue }
+            if entry.hasFinalSnapshot {
+                var finish = entry.finish
+                finish.expected_batches_count = max(entry.batchCount, finish.expected_batches_count ?? 0)
+                result.append(finish)
+                continue
+            }
+            let original = entry.finish
+            let end = max(entry.startedAt, entry.lastDurableAt)
+            // We cannot know the kill timestamp or recover RAM-only samples.
+            // End at the last durable packet, without inventing client metrics.
+            result.append(PendingTripFinish(
+                session_id: id, driver_id: original.driver_id, device_id: original.device_id,
+                client_ended_at: ISO8601DateFormatter().string(from: end),
+                created_at: ISO8601DateFormatter().string(from: entry.startedAt),
+                tracking_mode: original.tracking_mode, transport_mode: original.transport_mode,
+                trip_duration_sec: end.timeIntervalSince(entry.startedAt),
+                finish_reason: TripEndReason.processRestart.rawValue, client_metrics: nil,
+                device_context_json: nil, tail_activity_context_json: nil,
+                app_version: original.app_version, app_build: original.app_build,
+                ios_version: original.ios_version, device_model: original.device_model,
+                locale: original.locale, timezone: original.timezone,
+                expected_batches_count: entry.batchCount))
+        }
+        return result
+    }
+
+    func complete(_ id: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard UUID(uuidString: id) != nil else { return }
+        if try load(id) != nil { try FileManager.default.removeItem(at: url(id)) }
+        currentProcessTrips.remove(id)
+    }
+}
+
 final class NetworkManager {
     static let shared = NetworkManager()
 
@@ -227,6 +348,7 @@ final class NetworkManager {
             try FileManager.default.createDirectory(at: ingestQueueDir, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(item)
             try data.write(to: ingestItemFileURL(id: item.id), options: [.atomic])
+            try tripJournal.noteBatch(sessionID: item.sessionId, sequence: item.batch.batch_seq, durableAt: item.createdAt)
             return true
         } catch {
             logHandler?("[IngestQueue] persistence failed: \(error)")
@@ -358,6 +480,86 @@ final class NetworkManager {
     /// Enforce hard cap on persisted queue: drop oldest on disk (and from RAM if already loaded).
     // MARK: - Finish pending store (persisted)
 
+    private let tripJournal = ActiveTripRecoveryJournal(directory: FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("active-trip-recovery-v1", isDirectory: true))
+
+    /// Synchronously persist identity before starting the sensors.
+    func beginTripCheckpoint(sessionId: String, driverId: String, deviceId: String,
+                             trackingMode: String, transportMode: String, startedAt: Date) -> Bool {
+        let iso = ISO8601DateFormatter().string(from: startedAt)
+        let seed = PendingTripFinish(session_id: sessionId, driver_id: driverId, device_id: deviceId,
+            client_ended_at: iso, created_at: iso, tracking_mode: trackingMode, transport_mode: transportMode,
+            trip_duration_sec: nil, finish_reason: nil, client_metrics: nil, device_context_json: nil,
+            tail_activity_context_json: nil, app_version: appVersion(), app_build: appBuild(),
+            ios_version: iosVersion(), device_model: deviceModelIdentifier(), locale: localeId(), timezone: timeZoneId(),
+            expected_batches_count: 0)
+        do { try tripJournal.begin(seed, startedAt: startedAt); return true }
+        catch {
+            FileLogger.shared.log("[TRIP_JOURNAL] cannot persist new trip")
+            return false
+        }
+    }
+
+    // A normal stop snapshots its metadata after the final buffer flush, before
+    // the network drain/UI callback. The normal finish request can enrich it later.
+    func persistStoppedTripCheckpoint(sessionId: String, driverId: String, deviceId: String,
+                                      trackingMode: String, transportMode: String,
+                                      endedAt: String, duration: Double, reason: String,
+                                      expectedBatches: Int) {
+        let snapshot = PendingTripFinish(session_id: sessionId, driver_id: driverId, device_id: deviceId,
+            client_ended_at: endedAt, created_at: ISO8601DateFormatter().string(from: Date()),
+            tracking_mode: trackingMode, transport_mode: transportMode, trip_duration_sec: duration,
+            finish_reason: TripEndReason.canonical(reason), client_metrics: nil, device_context_json: nil,
+            tail_activity_context_json: nil, app_version: appVersion(), app_build: appBuild(),
+            ios_version: iosVersion(), device_model: deviceModelIdentifier(), locale: localeId(), timezone: timeZoneId(),
+            expected_batches_count: expectedBatches)
+        do { try tripJournal.saveFinal(snapshot) }
+        catch { FileLogger.shared.log("[TRIP_JOURNAL] stop checkpoint deferred") }
+    }
+
+    private var didRecoverInterruptedTrips = false
+
+    // Called after disk-index restore, before sending/deleting restored packets.
+    // No finishQueue.sync here: finishQueue may consult sendQueue.
+    private func recoverInterruptedTripsLocked() {
+        dispatchPrecondition(condition: .onQueue(sendQueue))
+        guard !didRecoverInterruptedTrips, unreadableIngestFiles.isEmpty, rejectedIngestCount == 0 else { return }
+        do {
+            for (ref, _) in pending where unpersistedIngest[ref.id] == nil {
+                try tripJournal.noteBatch(sessionID: ref.sessionId, sequence: ref.batchSeq, durableAt: ref.createdAt)
+            }
+            if let ref = activeIngestRef, unpersistedIngest[ref.id] == nil {
+                try tripJournal.noteBatch(sessionID: ref.sessionId, sequence: ref.batchSeq, durableAt: ref.createdAt)
+            }
+            let recovered = try tripJournal.interruptedFinishes()
+            didRecoverInterruptedTrips = true
+            guard !recovered.isEmpty else { return }
+            finishQueue.async {
+                var items = self.loadPendingFinishes()
+                var changed = false
+                for item in recovered where !self.isFinishCompleted(item.session_id) {
+                    if let idx = items.firstIndex(where: { $0.session_id == item.session_id }) {
+                        let count = max(items[idx].expected_batches_count ?? 0, item.expected_batches_count ?? 0)
+                        if items[idx].expected_batches_count != count {
+                            items[idx].expected_batches_count = count
+                            changed = true
+                        }
+                    } else {
+                        items.append(item)
+                        changed = true
+                        FileLogger.shared.log("[TRIP_JOURNAL] interrupted trip queued for finish")
+                    }
+                }
+                if changed { self.savePendingFinishes(items) }
+                if !items.isEmpty { self.scheduleRecovery(reason: "durable trip recovery") }
+            }
+        } catch {
+            // Keep journal and ingest intact if protected data or disk is unavailable.
+            FileLogger.shared.log("[TRIP_JOURNAL] recovery deferred")
+        }
+    }
+
     private let finishQueue = DispatchQueue(label: "NetworkManager.finishQueue")
     private let pendingFinishKey = "pending_trip_finishes_v1"
     private var finishRecoveryRunning = false
@@ -374,6 +576,8 @@ final class NetworkManager {
 
     private func markFinishCompleted(_ sessionId: String) {
         finishStateQueue.sync { finishedSessionIds.insert(sessionId) }
+        do { try tripJournal.complete(sessionId) }
+        catch { FileLogger.shared.log("[TRIP_JOURNAL] completion cleanup deferred") }
     }
 
     private func isFinishCompleted(_ sessionId: String) -> Bool {
@@ -404,6 +608,7 @@ final class NetworkManager {
         sendQueue.async { [weak self] in
             guard let self else { return }
             self.restoreIngestIndexLocked()
+            self.recoverInterruptedTripsLocked()
             self.kickoffIfNeeded()
         }
         startNetworkMonitor()
@@ -412,6 +617,7 @@ final class NetworkManager {
             self?.sendQueue.async { [weak self] in
                 guard let self else { return }
                 self.restoreIngestIndexLocked()
+                self.recoverInterruptedTripsLocked()
                 self.kickoffIfNeeded()
             }
         }
@@ -453,10 +659,16 @@ final class NetworkManager {
                 if restored {
                     self.ingestRetrySchedule.reset()
                     if !self.unreadableIngestFiles.isEmpty { self.restoreIngestIndexLocked() }
+                    self.recoverInterruptedTripsLocked()
                 }
                 self.kickoffIfNeeded()
             }
-            if restored { self.scheduleRecovery(reason: "network restored") }
+            if restored {
+                self.scheduleRecovery(reason: "network restored")
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .telemetryNetworkRestored, object: nil)
+                }
+            }
             self.lastPathSatisfied = satisfied
         }
 
@@ -466,6 +678,7 @@ final class NetworkManager {
     func recoverPendingTripsOnForeground() {
         sendQueue.async {
             if !self.unreadableIngestFiles.isEmpty { self.restoreIngestIndexLocked() }
+            self.recoverInterruptedTripsLocked()
             self.kickoffIfNeeded()
         }
         if pendingFinishCount() > 0 {
@@ -808,6 +1021,23 @@ final class NetworkManager {
         }
 
         let (ref, completion) = pending.remove(at: index)
+        if getDeliveryStats(sessionId: ref.sessionId).acknowledgedBatchIDs?.contains(ref.batchID) == true {
+            do {
+                try tripJournal.noteBatch(sessionID: ref.sessionId, sequence: ref.batchSeq, durableAt: ref.createdAt)
+                ingestRetrySchedule.acknowledge(id: ref.id)
+                unpersistedIngest.removeValue(forKey: ref.id)
+                unreadableIngestFiles.remove(ingestItemFileURL(id: ref.id))
+                removePersistedIngestItem(id: ref.id)
+                if let completion { DispatchQueue.main.async { completion(.success(())) } }
+                if hasPendingFinish(sessionId: ref.sessionId) { scheduleRecovery(reason: "durable ACK recovery") }
+            } catch {
+                pending.append((ref, completion))
+                ingestRetrySchedule.deferRetry(id: ref.id, now: Date())
+            }
+            publishStorageStateLocked()
+            sendQueue.async { self.kickoffIfNeeded() }
+            return
+        }
         let item: PendingIngestItem
         if let memory = unpersistedIngest[ref.id] {
             item = memory
@@ -845,9 +1075,19 @@ final class NetworkManager {
             self.sendQueue.async {
                 switch result {
                 case .success:
-                    self.ingestRetrySchedule.acknowledge(id: ref.id)
-                    self.unpersistedIngest.removeValue(forKey: ref.id)
-                    self.removePersistedIngestItem(id: ref.id)
+                    do {
+                        // Do not discard the only recoverable batch header until
+                        // its durable checkpoint has been advanced.
+                        try self.tripJournal.noteBatch(sessionID: ref.sessionId,
+                            sequence: ref.batchSeq, durableAt: ref.createdAt)
+                        self.ingestRetrySchedule.acknowledge(id: ref.id)
+                        self.unpersistedIngest.removeValue(forKey: ref.id)
+                        self.removePersistedIngestItem(id: ref.id)
+                    } catch {
+                        self.pending.append((ref, nil))
+                        self.ingestRetrySchedule.deferRetry(id: ref.id, now: Date())
+                        FileLogger.shared.log("[TRIP_JOURNAL] ACK checkpoint deferred")
+                    }
                 case .failure:
                     // Keep the original batch_id and sequence. A failed item cannot
                     // starve other eligible items, and does not require an app restart.
@@ -1224,9 +1464,9 @@ if attempt == 0 {
             return
         }
         // Persist the immutable finish request before attempting network I/O.
-        upsertPendingFinish(pending)
+        let durablePending = upsertPendingFinish(pending)
 
-        if !canAttemptFinish(pending) {
+        if !canAttemptFinish(durablePending) {
             self.scheduleRecovery(reason: "finish queued (waiting for own ingest)")
 
             let queuedReport = TripReport.queued(
@@ -1243,7 +1483,7 @@ if attempt == 0 {
         }
 
 
-        startFinishAttempt(pending, completion: completion)
+        startFinishAttempt(durablePending, completion: completion)
     }
 
     private func canAttemptFinish(_ pending: PendingTripFinish) -> Bool {
@@ -1909,12 +2149,17 @@ if let json = String(data: bodyData, encoding: .utf8) {
         }
     }
 
-    private func upsertPendingFinish(_ pending: PendingTripFinish) {
+    @discardableResult
+    private func upsertPendingFinish(_ pending: PendingTripFinish) -> PendingTripFinish {
         finishQueue.sync {
+            var durable = pending
+            do { durable = try self.tripJournal.saveFinal(pending) }
+            catch { FileLogger.shared.log("[TRIP_JOURNAL] final snapshot write failed") }
             var items = self.loadPendingFinishes()
             items.removeAll { $0.session_id == pending.session_id }
-            items.insert(pending, at: 0)
+            items.insert(durable, at: 0)
             self.savePendingFinishes(items)
+            return durable
         }
     }
 
@@ -2294,6 +2539,7 @@ enum NetworkError: Error, LocalizedError, CustomStringConvertible {
 
 extension Notification.Name {
     static let networkManagerDeliveryRouteDidChange = Notification.Name("NetworkManagerDeliveryRouteDidChange")
+    static let telemetryNetworkRestored = Notification.Name("TelemetryNetworkRestored")
 }
 
 extension Notification.Name {

@@ -50,6 +50,7 @@ protocol VideoArchiveStore {
     func urlForSession(sessionId: String) throws -> URL
     func archiveStats() throws -> (normalCount: Int, crashCount: Int, normalSizeBytes: Int64, crashSizeBytes: Int64)
     func segmentsCount(for sessionId: String) throws -> Int
+    func closedVideoSession(id: String) throws -> DashcamVideoSessionRecord?
 
     func updateSegmentTimelineMetadata(
         id: String,
@@ -800,6 +801,10 @@ final class JSONVideoArchiveStore: VideoArchiveStore {
         try queue.sync {
             try readIndex().segments.filter { $0.sessionId == sessionId }.count
         }
+    }
+
+    func closedVideoSession(id: String) throws -> DashcamVideoSessionRecord? {
+        try queue.sync { try readIndex().sessions.first { $0.id == id && $0.endedAt != nil } }
     }
 
     private func readIndex() throws -> ArchiveIndex {

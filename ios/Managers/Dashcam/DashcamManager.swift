@@ -51,6 +51,17 @@ final class DashcamManager: NSObject, ObservableObject {
     
     @Published private(set) var timerText: String = "00:00:00"
     @Published private(set) var activeVideoSessionId: String?
+    private var registrationDriverID: String?
+    private var registrationDeviceID: String?
+    private var registrationInitialTripID: String?
+    private var registrationLastTripID: String?
+
+    private func finalVideoTripID() -> String? {
+        if sensorManager.isCollectingNow {
+            registrationLastTripID = sensorManager.currentSessionId
+        }
+        return registrationLastTripID ?? registrationInitialTripID
+    }
     @Published private(set) var lastError: DashcamError?
 
     @Published private(set) var stopProgressText: String?
@@ -528,9 +539,16 @@ final class DashcamManager: NSObject, ObservableObject {
 
         if let sessionID = activeVideoSessionId {
             let endedAt = Date()
+            let finalTripID = finalVideoTripID()
+            crashCoordinator.enqueueServerVideoEnd(VideoSessionStopRequest(
+                video_session_id: sessionID, ended_at: ISO8601DateFormatter().string(from: endedAt),
+                stop_reason: DashcamStopTrigger.captureInterrupted.rawValue,
+                final_linked_trip_session_id: finalTripID,
+                segments_count: try? archiveStore.segmentsCount(for: sessionID),
+                total_size_bytes: try? archiveStore.totalUsageBytes(), device_id: registrationDeviceID),
+                cameraLog: makeFinalCameraLog(trigger: .captureInterrupted, endedAt: endedAt))
             try? archiveStore.finishVideoSession(id: sessionID, endedAt: endedAt,
-                finalLinkedTripSessionId: tripCoordinator.currentTripSessionId(),
-                stopReason: .captureInterrupted)
+                finalLinkedTripSessionId: finalTripID, stopReason: .captureInterrupted)
             lastStoppedVideoSessionId = sessionID
             lastStoppedVideoSessionEndedAt = endedAt
         }
@@ -835,6 +853,10 @@ final class DashcamManager: NSObject, ObservableObject {
         analyticsStartedVideo = nil
         analyticsStartedUptime = nil
         analyticsStartedConsent = nil
+        registrationDriverID = nil
+        registrationDeviceID = nil
+        registrationInitialTripID = nil
+        registrationLastTripID = nil
         videoUsage("video_start_requested", kind: trigger == .userButton ? "user_button" : "resume_after_interruption")
 
         print("[DASHCAM][START] startVideoMode begin trigger=\(trigger.rawValue)")
@@ -897,6 +919,10 @@ final class DashcamManager: NSObject, ObservableObject {
             )
 
             activeVideoSessionId = sessionId
+            registrationDriverID = sensorManager.currentTripOwnerDriverId
+            registrationDeviceID = sensorManager.deviceIdForDisplay
+            registrationInitialTripID = linkedTrip
+            registrationLastTripID = linkedTrip
             recordingStartedAt = Date()
             recordingStartCoordinate = sensorManager.latestKnownLocationCoordinate()
 
@@ -921,50 +947,24 @@ final class DashcamManager: NSObject, ObservableObject {
             print("[DASHCAM][START] recording started sessionId=\(sessionId)")
             Self.__dbg("[DASHCAM][START] recording started sessionId=\(sessionId)")
 
-            Task {
-                print("[DASHCAM][START] post /video/session/start")
-                Self.__dbg("[DASHCAM][START] post /video/session/start")
-
-                crashCoordinator.markServerVideoSessionPending(
-                    localVideoSessionId: sessionId,
-                    tripSessionId: linkedTrip,
-                    startedAt: Date(),
-                    deviceId: sensorManager.deviceIdForDisplay,
-                    driverId: sensorManager.driverId,
-                    tripSourceRaw: (ownership == .videoImplicit ? "video_implicit" : "manual"),
-                    cameraMode: cameraMode.backendValue,
-                    audioEnabled: settingsStore.enableMicrophone,
-                    appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
-                    iosVersion: UIDevice.current.systemVersion,
-                    deviceModel: UIDevice.current.model
-                )
-
-                do {
-                    try await networkManager.startVideoSession(
-                        VideoSessionStartRequest(
-                                        video_session_id: sessionId,
-                                        device_id: sensorManager.deviceIdForDisplay,
-                                        driver_id: sensorManager.driverId,
-                                        started_at: ISO8601DateFormatter().string(from: Date()),
-                                        linked_trip_session_id: linkedTrip,
-                                        trip_source: (ownership == .videoImplicit ? .videoImplicit : .manual),
-                                        camera_mode: cameraMode.backendValue,
-                                        audio_enabled: settingsStore.enableMicrophone,
-                                        app_version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
-                                        ios_version: UIDevice.current.systemVersion,
-                                        device_model: UIDevice.current.model
-                                    )
-                                )
-                    crashCoordinator.markServerVideoSessionConfirmed(localVideoSessionId: sessionId)
-                    Self.__dbg("[DASHCAM][START] /video/session/start SUCCESS sessionId=\(sessionId)")
-                } catch {
-                    print("[DASHCAM][START] /video/session/start deferred, error=\(error)")
-                    Self.__dbg("[DASHCAM][START] /video/session/start deferred, error=\(error)")
-                    Task {
-                        await crashCoordinator.attemptPendingServerVideoSessionStarts()
-                    }
-                }
-                        }
+            // Persist the immutable start before dispatching any network task.
+            // One coordinator owns both original send and retry.
+            crashCoordinator.markServerVideoSessionPending(
+                localVideoSessionId: sessionId,
+                tripSessionId: linkedTrip,
+                startedAt: recordingStartedAt ?? Date(),
+                deviceId: registrationDeviceID ?? sensorManager.deviceIdForDisplay,
+                driverId: registrationDriverID ?? sensorManager.currentTripOwnerDriverId,
+                tripSourceRaw: (ownership == .videoImplicit ? "video_implicit" : "manual"),
+                cameraMode: cameraMode.backendValue,
+                audioEnabled: settingsStore.enableMicrophone,
+                appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                iosVersion: UIDevice.current.systemVersion,
+                deviceModel: UIDevice.current.model
+            )
+            Task { @MainActor in
+                await crashCoordinator.attemptPendingServerVideoSessionStarts()
+            }
         } catch {
             guard captureEpoch == startEpoch, state == .preparing || state == .recording else { throw error }
             videoUsage("video_start_failed", kind: "startup", result: "error")
@@ -1126,6 +1126,7 @@ final class DashcamManager: NSObject, ObservableObject {
     func applicationDidBecomeActive() {
         Self.__dbg("[DASHCAM][APP] applicationDidBecomeActive state=\(state) movieOutput.isRecording=\(movieOutput.isRecording)")
         backgroundStopStartedAt = nil
+        crashCoordinator.wakeServerVideoDelivery()
         if state == .idle {
             resumeVideoIfNeeded()
             return
@@ -1386,6 +1387,7 @@ final class DashcamManager: NSObject, ObservableObject {
 
             let total = max(0, Int(Date().timeIntervalSince(started)))
             self.timerText = String(format: "%02d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+            if self.sensorManager.isCollectingNow { self.registrationLastTripID = self.sensorManager.currentSessionId }
             self.driverMonitoring.usage.updateTrip(self.sensorManager.isCollectingNow ? self.sensorManager.currentSessionId : nil)
             self.driverMonitoring.usage.flushIfDue()
             self.driverMonitoring.silenceIfFramesMissing()
@@ -1511,6 +1513,7 @@ final class DashcamManager: NSObject, ObservableObject {
         shouldResumeAfterInterruption = false
 
         let stopDate = Date()
+        let finalTripID = finalVideoTripID()
         finishVideoUsage(reason: trigger == .userButton ? "user_stop" : trigger.rawValue)
         Self.__dbg("[DASHCAM][STOP] finalizeStoppedSession begin trigger=\(trigger.rawValue) activeVideoSessionId=\(activeVideoSessionId ?? "nil")")
 
@@ -1528,31 +1531,24 @@ final class DashcamManager: NSObject, ObservableObject {
             let totalSize = try? archiveStore.totalUsageBytes()
 
             
-            if crashCoordinator.isServerVideoSessionConfirmed(sessionId) {
-                Self.__dbg("[DASHCAM][STOP] Posting server stop + camera-log sessionId=\(sessionId)")
-                try? await networkManager.stopVideoSession(
-                    VideoSessionStopRequest(
-                        video_session_id: sessionId,
-                        ended_at: ISO8601DateFormatter().string(from: stopDate),
-                        stop_reason: trigger.rawValue,
-                        final_linked_trip_session_id: tripCoordinator.currentTripSessionId(),
-                        segments_count: segmentsCount,
-                        total_size_bytes: totalSize
-                    )
-                )
-
-                await postFinalCameraLog(trigger: trigger)
-            } else {
-                print("[DASHCAM] Skipping server stop/camera-log until video session is confirmed")
-                Self.__dbg("[DASHCAM][STOP] Skipping server stop/camera-log until video session is confirmed sessionId=\(sessionId)")
-            }
-
+            let request = VideoSessionStopRequest(
+                video_session_id: sessionId,
+                ended_at: ISO8601DateFormatter().string(from: stopDate),
+                stop_reason: trigger.rawValue,
+                final_linked_trip_session_id: finalTripID,
+                segments_count: segmentsCount,
+                total_size_bytes: totalSize,
+                device_id: registrationDeviceID
+            )
+            let cameraLog = makeFinalCameraLog(trigger: trigger, endedAt: stopDate)
+            crashCoordinator.enqueueServerVideoEnd(request, cameraLog: cameraLog)
             try? archiveStore.finishVideoSession(
                 id: sessionId,
                 endedAt: stopDate,
-                finalLinkedTripSessionId: tripCoordinator.currentTripSessionId(),
+                finalLinkedTripSessionId: finalTripID,
                 stopReason: trigger
             )
+
         }
 
         await tripCoordinator.handleVideoStop(trigger: trigger)
@@ -1591,16 +1587,16 @@ final class DashcamManager: NSObject, ObservableObject {
         resumeVideoIfNeeded()
     }
 
-    private func postFinalCameraLog(trigger: DashcamStopTrigger) async {
-        guard let sessionId = activeVideoSessionId, let started = recordingStartedAt else { return }
+    private func makeFinalCameraLog(trigger: DashcamStopTrigger, endedAt: Date) -> DashcamCameraLogRequest? {
+        guard let sessionId = activeVideoSessionId, let started = recordingStartedAt,
+              let owner = registrationDriverID, let device = registrationDeviceID else { return nil }
 
         let stats = (try? archiveStore.archiveStats()) ?? (0, 0, 0, 0)
         let totalSize = try? archiveStore.totalUsageBytes()
         let segmentsCount = try? archiveStore.segmentsCount(for: sessionId)
         let endCoordinate = sensorManager.latestKnownLocationCoordinate()
 
-        let endedAt = Date()
-        let sessionRange = started...endedAt
+        let sessionRange = started...max(started, endedAt)
 
         let sessionSamples = sensorManager.samples(in: sessionRange)
         let sessionEvents = sensorManager.events(in: sessionRange)
@@ -1619,9 +1615,9 @@ final class DashcamManager: NSObject, ObservableObject {
 
         let payload = DashcamCameraLogRequest(
             video_session_id: sessionId,
-            linked_trip_session_id: tripCoordinator.currentTripSessionId(),
-            driver_id: sensorManager.driverId,
-            device_id: sensorManager.deviceIdForDisplay,
+            linked_trip_session_id: registrationInitialTripID,
+            driver_id: owner,
+            device_id: device,
             started_at: ISO8601DateFormatter().string(from: started),
             ended_at: ISO8601DateFormatter().string(from: endedAt),
             recording_start_lat: recordingStartCoordinate?.latitude,
@@ -1651,8 +1647,7 @@ final class DashcamManager: NSObject, ObservableObject {
             archive_crash_size_bytes: stats.3
         )
 
-        Self.__dbg("[DASHCAM][STOP] postFinalCameraLog sessionId=\(sessionId) trigger=\(trigger.rawValue)")
-        try? await networkManager.postDashcamCameraLog(payload)
+        return payload
     }
     
     

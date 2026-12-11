@@ -1453,6 +1453,11 @@ if self.debugPrintsEnabled {
             self.startIdleBackgroundLocationIfNeeded()
             self.refreshTripCountersNow()          // фиксируем elapsed “на момент ухода”
             self.ensureTripElapsedTimerRunning()   // если таймер по какой-то причине nil
+            // Best-effort tail flush on leaving the foreground. iOS may still
+            // terminate the process before it completes; never promise RAM recovery.
+            if self.isCollectingNow && !self.stopInProgress {
+                self.flushBuffersNow(enqueueAndWait: true, waitTimeoutSec: 0.4)
+            }
         }
 
         NotificationCenter.default.addObserver(
@@ -1529,8 +1534,19 @@ if self.debugPrintsEnabled {
         setAppStateOnMain(LocalizationCatalog.text(.statusCollecting))
 
 
-        sessionId = UUID().uuidString
-        activeTripDriverId = resolvedDriverId()
+        let newSession = UUID().uuidString
+        let owner = resolvedDriverId()
+        let startedAt = Date()
+        guard NetworkManager.shared.beginTripCheckpoint(sessionId: newSession, driverId: owner,
+            deviceId: deviceId, trackingMode: trackingMode, transportMode: transportMode,
+            startedAt: startedAt) else {
+            pushNetworkError("Cannot persist active trip")
+            setStatusOnMain(LocalizationCatalog.text(.statusStopped))
+            setAppStateOnMain(LocalizationCatalog.text(.appIdle))
+            return
+        }
+        sessionId = newSession
+        activeTripDriverId = owner
         operationalUsage.begin(sessionID: sessionId)
         UsageAnalytics.shared.record("trip_started", tripSessionID: sessionId, kind: trackingMode)
         
@@ -1558,7 +1574,7 @@ if self.debugPrintsEnabled {
 
 #endif
         
-        sessionStartedAt = Date()
+        sessionStartedAt = startedAt
         sessionEndedAt = nil
         
         // Start is called on the main actor. Claim ownership before any
@@ -1963,6 +1979,14 @@ if self.debugPrintsEnabled {
             completion(drained)
         }
 
+        let hadActiveTrip = isCollectingNow
+        let stoppedOwner = currentTripOwnerDriverId
+        let stoppedDevice = deviceIdForDisplay
+        let stoppedTracking = trackingMode
+        let stoppedTransport = transportMode
+        let stoppedDuration = Double(currentTripElapsedSec)
+        let stoppedAt = ISO8601DateFormatter().string(from: Date())
+
         // 1) Останавливаем сенсоры + ставим последний batch в очередь
         stopAll(reason: reason)
 
@@ -1976,6 +2000,13 @@ if self.debugPrintsEnabled {
         // transition or read its final batch count until that enqueue has completed.
         bufferQueue.async {
             DispatchQueue.main.async {
+                if hadActiveTrip {
+                    NetworkManager.shared.persistStoppedTripCheckpoint(sessionId: stoppedSession,
+                        driverId: stoppedOwner, deviceId: stoppedDevice,
+                        trackingMode: stoppedTracking, transportMode: stoppedTransport,
+                        endedAt: stoppedAt, duration: stoppedDuration, reason: reason,
+                        expectedBatches: self.createdBatchesCount)
+                }
                 if !self.isNetworkSatisfied {
                     finish(false)
                     return

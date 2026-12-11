@@ -22,6 +22,7 @@ struct VideoSessionStopRequest: Codable {
     let final_linked_trip_session_id: String?
     let segments_count: Int?
     let total_size_bytes: Int64?
+    var device_id: String? = nil
 }
 
 struct CrashClipEventRequest: Codable {
