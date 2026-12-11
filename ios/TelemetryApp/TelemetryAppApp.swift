@@ -87,6 +87,11 @@ struct TelemetryAppApp: App {
 
                     case .active:
                         UsageAnalytics.shared.phaseChanged("app_foreground")
+                        sensorManager.restoreProtectedIdentityIfNeeded()
+                        if UserDefaults.standard.bool(forKey: "didShowPermissionOnboarding") {
+                            dayMonitoring.reconcileRequestedMonitoring(
+                                UserDefaults.standard.string(forKey: "trackingMode") == "day_monitoring")
+                        }
                         NetworkManager.shared.recoverPendingTripsOnForeground()
                         dashcamManager.applicationDidBecomeActive()
 

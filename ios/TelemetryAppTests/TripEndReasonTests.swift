@@ -13,6 +13,14 @@ final class TripEndReasonTests: XCTestCase {
         }
     }
 
+    func testAutomaticStartRejectsStaleConfirmationAfterSuspension() {
+        XCTAssertFalse(AutoTripActivityTiming.canConfirmStart(now: 179, since: 10, observedAt: 10))
+        XCTAssertTrue(AutoTripActivityTiming.canConfirmStart(now: 179, since: 10, observedAt: 178))
+        XCTAssertFalse(AutoTripActivityTiming.canConfirmStart(now: 19, since: 10, observedAt: 10))
+        XCTAssertTrue(AutoTripActivityTiming.canConfirmStart(now: 20, since: 10, observedAt: 10))
+        XCTAssertFalse(AutoTripActivityTiming.canConfirmStart(now: 20, since: 10, observedAt: 21))
+    }
+
     func testAutomaticStartCreditsOnlyFreshObservedActivity() {
         XCTAssertEqual(AutoTripActivityTiming.startCredit(age: 7, enabledFor: 20), 7)
         XCTAssertEqual(AutoTripActivityTiming.startCredit(age: 35, enabledFor: 40), 10)

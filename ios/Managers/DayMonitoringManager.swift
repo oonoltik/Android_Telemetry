@@ -16,6 +16,11 @@ enum AutoTripActivityTiming {
         guard age.isFinite, age >= 0, age <= 60, enabledFor.isFinite, enabledFor >= 0 else { return 0 }
         return min(age, enabledFor, threshold)
     }
+
+    static func canConfirmStart(now: TimeInterval, since: TimeInterval, observedAt: TimeInterval,
+                                threshold: TimeInterval = 10) -> Bool {
+        now >= since && now >= observedAt && now - since >= threshold && now - observedAt <= 30
+    }
 }
 
 @MainActor
@@ -33,6 +38,75 @@ final class DayMonitoringManager: ObservableObject {
 
     // MARK: - Published (UI)
     @Published private(set) var isEnabled: Bool = false
+    @Published private(set) var motionAvailable = CMMotionActivityManager.isActivityAvailable()
+    @Published private(set) var motionAuthorized = false
+    private var lastHistoryQueryUptime: TimeInterval?
+    private var historyQueryRunning = false
+    private var lastAuthRetryUptime: TimeInterval?
+    private var authRetryRunning = false
+
+    /// Persisted user intent is independent from readiness. A foreground or
+    /// location wake reconciles permissions and recovers a transient auth error.
+    func reconcileRequestedMonitoring(_ requested: Bool) {
+        setEnabled(requested)
+        guard requested else { return }
+        refreshReadiness()
+        sensorManager.refreshIdleMonitoringLocation()
+        wakeForMovement()
+    }
+
+    private func refreshReadiness() {
+        let available = CMMotionActivityManager.isActivityAvailable()
+        let authorized = CMMotionActivityManager.authorizationStatus() == .authorized
+        if motionAvailable != available { motionAvailable = available }
+        if motionAuthorized != authorized { motionAuthorized = authorized }
+    }
+
+    private func retryAuthorizationIfNeeded() {
+        guard !sensorManager.isDriverAuthorizedOnThisDevice,
+              !sensorManager.deviceIdForDisplay.isEmpty,
+              sensorManager.driverAuthState == .temporarilyUnavailable ||
+                  sensorManager.driverAuthState == .unknown,
+              !authRetryRunning else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastAuthRetryUptime, now - last < 30 { return }
+        lastAuthRetryUptime = now
+        authRetryRunning = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.authRetryRunning = false }
+            try? await self.sensorManager.ensureDriverReadyForAppLaunch()
+            self.evaluateActivity()
+        }
+    }
+
+    func wakeForMovement() {
+        guard isEnabled else { return }
+        refreshReadiness()
+        retryAuthorizationIfNeeded()
+        // Evaluate immediately on a wake rather than relying on a suspended Timer.
+        evaluateActivity()
+        guard motionAuthorized, !historyQueryRunning,
+              !sensorManager.isCollectingNow || ownsActiveTrip else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastHistoryQueryUptime, now - last < 10 { return }
+        lastHistoryQueryUptime = now
+        historyQueryRunning = true
+        let generation = activityGeneration
+        let end = Date()
+        motionActivity.queryActivityStarting(from: end.addingTimeInterval(-90), to: end,
+                                             to: activityQueue) { [weak self] activities, _ in
+            Task { @MainActor in
+                guard let self, self.activityGeneration == generation else { return }
+                self.historyQueryRunning = false
+                guard self.isEnabled, let latest = activities?.max(by: { $0.startDate < $1.startDate }) else { return }
+                // Do not infer motion from an old historical episode.
+                let age = Date().timeIntervalSince(latest.startDate)
+                guard age >= 0, age <= 60 else { return }
+                self.handle(activity: latest)
+            }
+        }
+    }
     @Published private(set) var state: State = .disabled
     @Published private(set) var lastActivityText: String = "—"
     @Published private(set) var tripsCompletedToday: Int = 0
@@ -53,6 +127,10 @@ final class DayMonitoringManager: ObservableObject {
     init(sensorManager: SensorManager) {
         self.sensorManager = sensorManager
         activityQueue.name = "DayMonitoring.ActivityQueue"
+        activityQueue.maxConcurrentOperationCount = 1
+        sensorManager.onIdleLocationWake = { [weak self] in
+            Task { @MainActor in self?.wakeForMovement() }
+        }
     }
 
     // MARK: - Public API
@@ -63,6 +141,7 @@ final class DayMonitoringManager: ObservableObject {
     func prepareForManualStop() {
         guard isEnabled else { return }
         awaitingNonAutomotiveAfterManualStop = lastAutomotive != false
+        manualStopAt = Date()
         autoTripSessionId = nil
         state = .idle
         resetActivityCandidate()
@@ -71,6 +150,8 @@ final class DayMonitoringManager: ObservableObject {
     private var activityTimer: Timer?
     private var enabledUptime: TimeInterval = 0
     private var lastActivityStartDate: Date?
+    private var lastActivityObservedUptime: TimeInterval?
+    private var manualStopAt: Date?
     private var lastAutomotive: Bool?
     private var automotiveUptime: TimeInterval?
     private var nonAutomotiveUptime: TimeInterval?
@@ -90,18 +171,21 @@ final class DayMonitoringManager: ObservableObject {
 
     func enable() {
         guard !isEnabled else { return }
-        guard CMMotionActivityManager.isActivityAvailable() else {
+        refreshReadiness()
+        guard motionAvailable else {
             lastActivityText = LocalizationCatalog.text(.activityUnavailable)
             return
         }
         isEnabled = true
         awaitingNonAutomotiveAfterManualStop = false
+        manualStopAt = nil
         enabledUptime = ProcessInfo.processInfo.systemUptime
         state = .idle
         lastTripFinishStatus = ""
         resetActivityCandidate()
         startMotionActivity()
         sensorManager.setDayMonitoringKeepAliveEnabled(true)
+        wakeForMovement()
     }
 
     func disable() {
@@ -120,6 +204,7 @@ final class DayMonitoringManager: ObservableObject {
 
     private func resetActivityCandidate() {
         lastActivityStartDate = nil
+        lastActivityObservedUptime = nil
         lastAutomotive = nil
         automotiveUptime = nil
         nonAutomotiveUptime = nil
@@ -148,21 +233,27 @@ final class DayMonitoringManager: ObservableObject {
 
     private func stopMotionActivity() {
         activityGeneration = UUID()
+        historyQueryRunning = false
+        lastHistoryQueryUptime = nil
         activityTimer?.invalidate()
         activityTimer = nil
         motionActivity.stopActivityUpdates()
     }
 
     private func handle(activity: CMMotionActivity) {
+        refreshReadiness()
         if let last = lastActivityStartDate, activity.startDate < last { return }
+        if let stop = manualStopAt, activity.startDate < stop { return }
         lastActivityStartDate = activity.startDate
         lastActivityText = formatActivity(activity)
         if awaitingNonAutomotiveAfterManualStop {
             guard !activity.automotive else { return }
             awaitingNonAutomotiveAfterManualStop = false
         }
+        manualStopAt = nil
         let automotive = activity.automotive && (state == .inTrip || activity.confidence != .low)
         let now = ProcessInfo.processInfo.systemUptime
+        lastActivityObservedUptime = now
         if lastAutomotive != automotive {
             lastAutomotive = automotive
             let age = Date().timeIntervalSince(activity.startDate)
@@ -199,7 +290,9 @@ final class DayMonitoringManager: ObservableObject {
 
         let now = ProcessInfo.processInfo.systemUptime
         if lastAutomotive == true, state == .idle,
-           let since = automotiveUptime, now - since >= startConfirmSec {
+           let since = automotiveUptime, let observed = lastActivityObservedUptime,
+           AutoTripActivityTiming.canConfirmStart(now: now, since: since, observedAt: observed,
+                                                  threshold: startConfirmSec) {
             startTripAuto()
         } else if lastAutomotive == false, state == .inTrip,
                   let since = nonAutomotiveUptime, now - since >= stopConfirmSec {

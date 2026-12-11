@@ -332,11 +332,13 @@ final class SensorManager: NSObject, ObservableObject {
     @MainActor
     private func ensureLocalAutoDriverIdIfNeeded() {
         let trimmed = driverId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty else { return }
+        guard trimmed.isEmpty, !deviceId.isEmpty else { return }
         updateDriverId(defaultAutoDriverId())
     }
 
+    @MainActor
     func ensureDriverReadyForAppLaunch() async throws {
+        guard !deviceId.isEmpty, driverAuthState != .checking else { return }
         await MainActor.run {
             ensureLocalAutoDriverIdIfNeeded()
             self.driverAuthState = .checking
@@ -382,6 +384,9 @@ final class SensorManager: NSObject, ObservableObject {
             if authNetworkError || backendUnavailable {
                 await setDriverAuthTemporarilyUnavailable(ns.localizedDescription)
                 return
+            }
+            if driverAuthState == .checking {
+                await setDriverAuthTemporarilyUnavailable(ns.localizedDescription)
             }
             throw error
         }
@@ -620,6 +625,8 @@ final class SensorManager: NSObject, ObservableObject {
     
     // Day monitoring should keep app alive in background (low-power)
     private var dayMonitoringKeepAliveEnabled: Bool = false
+    private var idleStandardLocationRunning = false
+    var onIdleLocationWake: (() -> Void)?
 
 
 
@@ -1207,40 +1214,34 @@ if self.debugPrintsEnabled {
     /// - On first creation, clears existing Bearer token to avoid
     ///   403 device_id mismatch with previously issued tokens.
     private static func loadOrCreateStableDeviceId(deviceIdKeychainKey: String) -> (id: String, createdNew: Bool) {
-        if let data = KeychainStore.shared.get(deviceIdKeychainKey),
-           let s = String(data: data, encoding: .utf8),
-           !s.isEmpty {
-            #if DEBUG
-            print("[DEVICEID] loaded from keychain")
-            #endif
-            return (s, false)
-        }
-
-        let newId = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
-        
-        #if DEBUG
-        print("[DEVICEID] creating NEW id; trying to store in keychain")
-        #endif
-        
         do {
-            try KeychainStore.shared.set(Data(newId.utf8), for: deviceIdKeychainKey)
-            #if DEBUG
-            print("[DEVICEID] stored OK")
-            #endif
-            
+            if let data = try KeychainStore.shared.readExisting(deviceIdKeychainKey) {
+                guard let id = String(data: data, encoding: .utf8), !id.isEmpty else {
+                    FileLogger.shared.log("[DEVICEID] invalid stored identity; recording blocked")
+                    return ("", false)
+                }
+                return (id, false)
+            }
+            // Only a genuinely absent item permits creating a new identity.
+            let newID = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+            try KeychainStore.shared.set(Data(newID.utf8), for: deviceIdKeychainKey)
+            return (newID, true)
         } catch {
-            
-            #if DEBUG
-            print("[DEVICEID] store FAILED: \(error)")
-            #endif
-            
-            // If Keychain write fails, we still use the ID for this run.
-            // It may be re-created on next launch.
+            FileLogger.shared.log("[DEVICEID] unavailable; recording blocked until unlock")
+            return ("", false)
         }
-        return (newId, true)
     }
 
-
+    @MainActor
+    func restoreProtectedIdentityIfNeeded() {
+        KeychainStore.shared.prepareBackgroundAccess()
+        guard deviceId.isEmpty, !isCollectingNow else { return }
+        let restored = Self.loadOrCreateStableDeviceId(deviceIdKeychainKey: deviceIdKeychainKey)
+        guard !restored.id.isEmpty else { return }
+        deviceId = restored.id
+        if restored.createdNew { AuthManager.shared.clearToken() }
+        UsageAnalytics.shared.configure(deviceID: deviceId)
+    }
 
     // MARK: - Init
 
@@ -1503,7 +1504,7 @@ if self.debugPrintsEnabled {
 
 
     func startCollecting() {
-        guard !stopInProgress, !ingestStorageBlocked else { return }
+        guard !stopInProgress, !ingestStorageBlocked, !deviceId.isEmpty else { return }
         // 0) Защита от повторного Start: НЕ пересоздаём sessionId и НЕ сбрасываем буферы
         if isCollectingNow {
             #if DEBUG
@@ -1670,6 +1671,7 @@ if self.debugPrintsEnabled {
         // 4) Применяем policy фонового GPS и запускаем GPS/Heading
         applyBackgroundGpsPolicy()
 
+        idleStandardLocationRunning = false
         locationManager.stopMonitoringSignificantLocationChanges()
         locationManager.startUpdatingLocation()
 
@@ -1987,49 +1989,44 @@ if self.debugPrintsEnabled {
     // MARK: - Location   
 
     private func stopLocation() {
+        idleStandardLocationRunning = false
         locationManager.stopUpdatingLocation()
         if CLLocationManager.headingAvailable() {
             locationManager.stopUpdatingHeading()
         }
     }
-//    старый вариант -он рабочий
-//    private func startIdleBackgroundLocationIfNeeded() {
-//        guard dayMonitoringKeepAliveEnabled else { return }
-//        guard !isCollectingNow else { return }
-//        guard locationManager.authorizationStatus == .authorizedAlways else { return }
-//
-//        // Low-power keep-alive: wakes app on movement
-//        locationManager.activityType = .automotiveNavigation
-//        locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-//        locationManager.distanceFilter = 200
-//        locationManager.pausesLocationUpdatesAutomatically = false
-//
-//        // Important: significant-change is what keeps background wake-ups alive
-//        locationManager.startMonitoringSignificantLocationChanges()
-//    }
-    
+    /// Standard low-resolution updates provide movement wakeups in addition to
+    /// significant-change delivery. Idle fixes never become trip samples.
+    func refreshIdleMonitoringLocation() {
+        applyBackgroundGpsPolicy()
+        startIdleBackgroundLocationIfNeeded()
+    }
+
     private func startIdleBackgroundLocationIfNeeded() {
-        guard dayMonitoringKeepAliveEnabled else { return }
         guard !isCollectingNow else { return }
-        guard locationManager.authorizationStatus == .authorizedAlways else { return }
-
-        locationManager.activityType = .automotiveNavigation
-        locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        locationManager.distanceFilter = 200
+        guard dayMonitoringKeepAliveEnabled,
+              locationManager.authorizationStatus == .authorizedAlways else {
+            stopIdleBackgroundLocation()
+            return
+        }
+        guard !idleStandardLocationRunning else { return }
+        locationManager.activityType = .otherNavigation
+        locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        locationManager.distanceFilter = 50
         locationManager.pausesLocationUpdatesAutomatically = false
-
-        #if DEBUG
-        print("[GPS] startMonitoringSignificantLocationChanges")
-        #endif
-
         locationManager.startMonitoringSignificantLocationChanges()
+        locationManager.startUpdatingLocation()
+        idleStandardLocationRunning = true
+        FileLogger.shared.log("[AUTO_TRIP] idle location standard+significant started")
     }
 
     private func stopIdleBackgroundLocation() {
         locationManager.stopMonitoringSignificantLocationChanges()
+        if idleStandardLocationRunning && !isCollectingNow {
+            locationManager.stopUpdatingLocation()
+        }
+        idleStandardLocationRunning = false
     }
-
-
 
     // MARK: - Motion
     
@@ -4757,12 +4754,19 @@ extension SensorManager: CLLocationManagerDelegate {
     
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         refreshLocationAuthText()
-        applyBackgroundGpsPolicy()
+        refreshIdleMonitoringLocation()
     }
 
     
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
+        if dayMonitoringKeepAliveEnabled && (!isCollectingNow || trackingMode == "day_monitoring") {
+            let age = Date().timeIntervalSince(loc.timestamp)
+            if age >= -5 && age <= 60 && loc.horizontalAccuracy >= 0 {
+                onIdleLocationWake?()
+            }
+            if !isCollectingNow { return }
+        }
         // Diagnostic quality is measured before the existing scoring filter.
         if isCollectingNow {
             operationalUsage.observeFix(sessionID: currentSessionId, timestamp: loc.timestamp,

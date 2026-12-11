@@ -102,6 +102,11 @@ enum LocalizationKey: String {
     case automaticTripsTransportNote
     case monitoringWaitingForTrip
     case monitoringOff
+    case monitoringAuthWaiting
+    case monitoringLocationPermission
+    case monitoringMotionPermission
+    case monitoringIdentityWaiting
+    case monitoringStarting
     case pendingTripFinishes
     case activity
     case state

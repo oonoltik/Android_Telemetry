@@ -51,9 +51,18 @@ final class AuthManager {
     /// Ensure token exists (and refresh it if missing).
     /// The call is deduplicated: concurrent callers will await the same task.
     func ensureToken(baseURL: URL, deviceId: String) async throws -> String {
+        guard !deviceId.isEmpty,
+              let stored = try KeychainStore.shared.readExisting("telemetry_device_id_v1"),
+              String(data: stored, encoding: .utf8) == deviceId else {
+            // Preserve legacy queued requests, but never attest a different
+            // identity or attach this installation's bearer to it.
+            throw NSError(domain: "DeviceIdentity", code: 1)
+        }
         let t0 = Date()
 
-        if let t = currentToken() {
+        // Inaccessible Keychain is not equivalent to a missing token.
+        if let data = try KeychainStore.shared.readExisting(tokenKey),
+           let t = String(data: data, encoding: .utf8), !t.isEmpty {
             debugAuthLog("[AUTH] cache HIT token len=\(t.count) dt=\(Date().timeIntervalSince(t0))s")
             return t
         }
@@ -142,7 +151,7 @@ final class AuthManager {
 
         // 2) keyId (persisted)
         var keyId: String
-        if let existing = KeychainStore.shared.get(keyIdKey),
+        if let existing = try KeychainStore.shared.readExisting(keyIdKey),
            let s = String(data: existing, encoding: .utf8),
            !s.isEmpty {
             keyId = s

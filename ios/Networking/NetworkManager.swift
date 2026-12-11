@@ -362,6 +362,7 @@ final class NetworkManager {
     private let pendingFinishKey = "pending_trip_finishes_v1"
     private var finishRecoveryRunning = false
     private var activeFinishSessions = Set<String>()
+    private var finishRetrySchedule = TelemetryRetrySchedule()
     
     // MARK: - Finish completed guard (in-memory, NOT affecting ingest queue)
 
@@ -1253,7 +1254,8 @@ if attempt == 0 {
     private func startFinishAttempt(_ pending: PendingTripFinish,
                                     completion: @escaping (Result<TripReport, Error>) -> Void) {
         finishQueue.async {
-            guard !self.activeFinishSessions.contains(pending.session_id), self.canAttemptFinish(pending) else {
+            guard !self.activeFinishSessions.contains(pending.session_id), self.canAttemptFinish(pending),
+                  self.finishRetrySchedule.firstReadyIndex(ids: [pending.session_id], now: Date()) != nil else {
                 DispatchQueue.main.async {
                     completion(.failure(httpStatus(code: 202, body: "finish already in progress")))
                 }
@@ -1265,10 +1267,13 @@ if attempt == 0 {
                     self.finishQueue.async {
                         self.activeFinishSessions.remove(pending.session_id)
                         if case .failure(let error) = result {
-                            let code = (error as NSError).code
-                            FileLogger.shared.log("[TRIP_FINISH] failed code=\(code)")
+                            self.finishRetrySchedule.deferRetry(id: pending.session_id, now: Date())
+                            let ns = error as NSError
+                            let status = (error as? httpStatus)?.code ?? 0
+                            FileLogger.shared.log("[TRIP_FINISH] failed domain=\(ns.domain) code=\(ns.code) http=\(status)")
                             self.scheduleRecovery(reason: "finish still pending")
                         } else {
+                            self.finishRetrySchedule.acknowledge(id: pending.session_id)
                             FileLogger.shared.log("[TRIP_FINISH] confirmed")
                         }
                         DispatchQueue.main.async { completion(result) }
@@ -1355,7 +1360,8 @@ if attempt == 0 {
             self.finishRecoveryRunning = true
             let items = self.loadPendingFinishes().sorted { $0.created_at < $1.created_at }
             let ready = items.filter {
-                self.canAttemptFinish($0) && !self.activeFinishSessions.contains($0.session_id)
+                self.canAttemptFinish($0) && !self.activeFinishSessions.contains($0.session_id) &&
+                    self.finishRetrySchedule.firstReadyIndex(ids: [$0.session_id], now: Date()) != nil
             }
             // Never wait on a semaphore on finishQueue: ACK removal and other
             // trips must be able to progress while a request is outstanding.

@@ -235,6 +235,17 @@ struct ContentView: View {
     }
     
     
+    private var monitoringBadgeKey: LocalizationKey {
+        guard trackingMode == .dayMonitoring else { return .monitoringOff }
+        guard !sensorManager.deviceIdForDisplay.isEmpty else { return .monitoringIdentityWaiting }
+        guard dayMonitoring.motionAvailable else { return .activityUnavailable }
+        guard dayMonitoring.motionAuthorized else { return .monitoringMotionPermission }
+        guard sensorManager.isLocationAlwaysAuthorized else { return .monitoringLocationPermission }
+        guard sensorManager.isDriverAuthorizedOnThisDevice else { return .monitoringAuthWaiting }
+        guard dayMonitoring.isEnabled else { return .monitoringStarting }
+        return .monitoringWaitingForTrip
+    }
+
     private var shouldShowTripSummaryCard: Bool {
         sensorManager.isCollectingNow ||
             (sensorManager.currentTripTrackingMode != "day_monitoring" && sensorManager.currentTripElapsedSec > 0)
@@ -387,13 +398,9 @@ struct ContentView: View {
                     _TripStateBadgeView(
                         isTripActive: isTripActive,
                         activeText: t(.recording),
-                        idleText: trackingMode == .dayMonitoring
-                            ? t(dayMonitoring.isEnabled
-                                ? (sensorManager.isLocationAlwaysAuthorized ? .monitoringWaitingForTrip : .alwaysRequiredMessage)
-                                : .monitoringOff)
-                            : t(.ready),
-                        idleColor: trackingMode == .dayMonitoring &&
-                            (!dayMonitoring.isEnabled || !sensorManager.isLocationAlwaysAuthorized) ? .gray : .green
+                        idleText: t(monitoringBadgeKey),
+                        idleColor: trackingMode == .dayMonitoring
+                            ? (monitoringBadgeKey == .monitoringWaitingForTrip ? .green : .orange) : .gray
                     )
                     
                     if FeatureFlags.isDeveloperBuild {
@@ -834,7 +841,7 @@ struct ContentView: View {
                             set: { enabled in
                                 guard !sensorManager.isTripTransitioning else { return }
                                 trackingModeRaw = enabled ? TrackingMode.dayMonitoring.rawValue : TrackingMode.singleTrip.rawValue
-                                dayMonitoring.setEnabled(enabled && sensorManager.isDriverAuthorizedOnThisDevice)
+                                dayMonitoring.reconcileRequestedMonitoring(enabled)
                             }
                         )) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -1125,8 +1132,7 @@ struct ContentView: View {
                     Task {
                         do {
                             try await sensorManager.ensureDriverReadyForAppLaunch()
-                            dayMonitoring.setEnabled(trackingMode == .dayMonitoring &&
-                                                     sensorManager.isDriverAuthorizedOnThisDevice)
+                            dayMonitoring.reconcileRequestedMonitoring(trackingMode == .dayMonitoring)
                         } catch {
                             let currentDriverId = sensorManager.driverId.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1142,7 +1148,7 @@ struct ContentView: View {
                 }
                 .onChange(of: sensorManager.isDriverAuthorizedOnThisDevice) { authorized in
                     if didShowPermissionOnboarding {
-                        dayMonitoring.setEnabled(authorized && trackingMode == .dayMonitoring)
+                        dayMonitoring.reconcileRequestedMonitoring(trackingMode == .dayMonitoring)
                     }
                 }
                 .onChange(of: sensorManager.currentSessionId) { _ in
