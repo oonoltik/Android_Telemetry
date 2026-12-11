@@ -580,16 +580,11 @@ struct ContentView: View {
                         Picker("", selection: Binding(
                             get: { trackingModeRaw },
                             set: { raw in
-                                trackingModeRaw = raw
-                                
-                                // Важно: при переключении режимов не допускаем конфликтов
+                                guard !sensorManager.isTripTransitioning,
+                                      !sensorManager.isCollectingNow || dayMonitoring.ownsActiveTrip else { return }
                                 let newMode = TrackingMode(rawValue: raw) ?? .singleTrip
-                                if newMode == .singleTrip {
-                                    dayMonitoring.setEnabled(false)
-                                } else {
-                                    // В day monitoring НЕ стартуем сразу trip-сессию.
-                                    // Пользователь отдельно включает мониторинг кнопкой ниже.
-                                }
+                                trackingModeRaw = newMode.rawValue
+                                dayMonitoring.setEnabled(newMode == .dayMonitoring)
                             }
                         )) {
                             ForEach(TrackingMode.allCases) { mode in
@@ -597,7 +592,8 @@ struct ContentView: View {
                             }
                         }
                         .pickerStyle(.segmented)
-                        .disabled(sensorManager.isCollectingNow || sensorManager.isTripTransitioning)
+                        .disabled(sensorManager.isTripTransitioning ||
+                                  (sensorManager.isCollectingNow && !dayMonitoring.ownsActiveTrip))
                         .accessibilityIdentifier("trip_tracking_mode")
                         .padding(.horizontal)
                     }
@@ -921,11 +917,6 @@ struct ContentView: View {
                                 }
                             }
 
-                            Toggle(t(.automaticTripMonitoring), isOn: Binding(
-                                get: { dayMonitoring.isEnabled },
-                                set: { dayMonitoring.setEnabled($0) }
-                            ))
-                            .accessibilityIdentifier("automatic_trip_monitoring")
                             Text(t(.dayMonitoringNote))
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
@@ -1170,9 +1161,8 @@ struct ContentView: View {
                     Task {
                         do {
                             try await sensorManager.ensureDriverReadyForAppLaunch()
-                            if trackingMode == .dayMonitoring && sensorManager.isDriverAuthorizedOnThisDevice {
-                                dayMonitoring.restoreIfRequested()
-                            }
+                            dayMonitoring.setEnabled(trackingMode == .dayMonitoring &&
+                                                     sensorManager.isDriverAuthorizedOnThisDevice)
                         } catch {
                             let currentDriverId = sensorManager.driverId.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1184,6 +1174,11 @@ struct ContentView: View {
                         }
 
                         await refreshHomeMetrics()
+                    }
+                }
+                .onChange(of: sensorManager.isDriverAuthorizedOnThisDevice) { authorized in
+                    if authorized && trackingMode == .dayMonitoring && didShowPermissionOnboarding {
+                        dayMonitoring.setEnabled(true)
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .manualTripAutoFinishDidTrigger)) { note in

@@ -56,7 +56,6 @@ final class DayMonitoringManager: ObservableObject {
     }
 
     // MARK: - Public API
-    private static let requestedKey = "day_monitoring_user_requested_v1"
     private var finishing = false
     private var activityGeneration = UUID()
     private var activityTimer: Timer?
@@ -66,17 +65,17 @@ final class DayMonitoringManager: ObservableObject {
     private var automotiveUptime: TimeInterval?
     private var nonAutomotiveUptime: TimeInterval?
 
+    /// The persisted tracking-mode selector is the only monitoring preference.
+    /// No second on/off flag can conflict with the selected mode.
+    var ownsActiveTrip: Bool {
+        guard let owned = autoTripSessionId else { return false }
+        return sensorManager.isCollectingNow && sensorManager.currentSessionId == owned
+    }
+
     func setEnabled(_ enabled: Bool) {
         guard enabled != isEnabled else { return }
         UsageAnalytics.shared.record("auto_monitoring_requested", result: enabled ? "enabled" : "disabled")
-        UserDefaults.standard.set(enabled, forKey: Self.requestedKey)
         if enabled { enable() } else { disable() }
-    }
-
-    /// Restore only a previously explicit user opt-in, not on a fresh install.
-    func restoreIfRequested() {
-        guard UserDefaults.standard.bool(forKey: Self.requestedKey) else { return }
-        enable()
     }
 
     func enable() {
@@ -95,7 +94,6 @@ final class DayMonitoringManager: ObservableObject {
     }
 
     func disable() {
-        UserDefaults.standard.set(false, forKey: Self.requestedKey)
         guard isEnabled else { return }
         // Invalidate queued activity callbacks before stopping the owned trip.
         isEnabled = false
