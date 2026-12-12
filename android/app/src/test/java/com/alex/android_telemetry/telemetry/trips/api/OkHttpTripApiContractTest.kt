@@ -29,6 +29,29 @@ class OkHttpTripApiContractTest {
     }
 
     @Test
+    fun archive_total_is_independent_of_page_size() {
+        val all = json.decodeFromString(RecentTripsResponseDto.serializer(),
+            """{"status":"ok","trips":[{"session_id":"a"}],"archive_filter":"all","offset":30,"total_count":112}""")
+        val distance = json.decodeFromString(RecentTripsResponseDto.serializer(),
+            """{"status":"ok","trips":[],"archive_filter":"distance","offset":120,"total_count":101}""")
+        assertEquals(112, all.totalCount)
+        assertEquals(1, all.trips.size)
+        assertEquals(30, all.offset)
+        assertEquals(101, distance.totalCount)
+        assertTrue(distance.trips.isEmpty())
+    }
+
+    @Test
+    fun archive_total_is_optional_for_older_servers_and_supports_zero() {
+        val legacy = json.decodeFromString(RecentTripsResponseDto.serializer(),
+            """{"status":"ok","trips":[]}""")
+        val empty = json.decodeFromString(RecentTripsResponseDto.serializer(),
+            """{"status":"ok","trips":[],"archive_filter":"all","offset":0,"total_count":0}""")
+        assertEquals(null, legacy.totalCount)
+        assertEquals(0, empty.totalCount)
+    }
+
+    @Test
     fun performFinishTrip_posts_contract_payload_without_persistence_metadata() = runBlocking {
         val unauthorizedCalled = AtomicBoolean(false)
         val interceptor = CapturingFinishInterceptor()
