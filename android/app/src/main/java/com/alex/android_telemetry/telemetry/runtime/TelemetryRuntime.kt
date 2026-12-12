@@ -173,6 +173,7 @@ class TelemetryOrchestrator(
 
     private var collectionJob: Job? = null
     private val flushMutex = Mutex()
+    private val recordingMutex = Mutex()
     private val tripMetricsAccumulator = TripMetricsAccumulator()
 
     private suspend fun shouldResumeCollectedSession(
@@ -347,7 +348,8 @@ class TelemetryOrchestrator(
     ) {
         val current = state.value
 
-        if (current.sessionId != null && current.telemetryMode == TelemetryMode.COLLECTING) {
+        if (current.sessionId != null && (current.telemetryMode == TelemetryMode.COLLECTING ||
+                    current.telemetryMode == TelemetryMode.FINISHING)) {
             Log.d(
                 "TelemetryTrip",
                 "startTrip(): ignored, already collecting sessionId=${current.sessionId}"
@@ -454,9 +456,15 @@ class TelemetryOrchestrator(
             "stopTrip(): sessionId=$sessionId driverId=$driverId deviceId=$deviceId trackingMode=${current.trackingMode} transportMode=$transportMode"
         )
 
-        val finishingState = stateMachine.finish(current, now)
-        mutableState.emit(finishingState)
-        runtimeStateStore.save(finishingState)
+        // Freeze after the in-progress canonical frame and its enqueue.
+        val finishingState = recordingMutex.withLock {
+            val latest = state.value
+            if (latest.sessionId != sessionId || latest.telemetryMode == TelemetryMode.FINISHING) return
+            stateMachine.finish(latest, now).also {
+                mutableState.emit(it)
+                runtimeStateStore.save(it)
+            }
+        }
         com.alex.android_telemetry.telemetry.analytics.OperationalUsage.end()
         com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_stopped", trip = sessionId, kind = current.trackingMode?.name?.lowercase(), result = reason.wireValue, durationMs = current.startedAt?.let { (now.toEpochMilliseconds() - it.toEpochMilliseconds()).coerceAtLeast(0L) })
 
@@ -469,6 +477,19 @@ class TelemetryOrchestrator(
         pedometerSource.stop()
         altimeterSource.stop()
         screenInteractionSource.stop()
+
+        // Persist the final window before sending finish or releasing this session.
+        try {
+            flushNowForState(finishingState, now)
+        } catch (t: Throwable) {
+            Log.e("TelemetryTrip", "Final telemetry persistence failed", t)
+            mutableState.emit(state.value.copy(
+                finishUiState = TripFinishUiState.FINISH_FAILED,
+                lastFinishError = "Final telemetry persistence failed",
+            ))
+            throw t
+        }
+        val expectedBatches = batchSequenceStore.current()
 
         var finalUiState = TripFinishUiState.IDLE
         var finalPendingFinish = false
@@ -507,6 +528,7 @@ class TelemetryOrchestrator(
                 },
                 tripDurationSec = tripDurationSec,
                 finishReason = reason.wireValue,
+                expectedBatchesCount = expectedBatches,
                 clientMetrics = clientMetrics,
                 tripSummary = null,
                 tripMetricsRaw = null,
@@ -568,39 +590,20 @@ class TelemetryOrchestrator(
             lastFinishError = finalError,
         )
 
-        mutableState.emit(stoppedState)
+        // Reset before publishing idle, never in a delayed coroutine.
         runtimeStateStore.clear()
-
-        collectionJob?.cancel()
-        collectionJob = null
+        batchSequenceStore.reset()
+        latestActivity = null
+        latestPedometer = null
+        latestAltimeter = null
+        latestScreenInteraction = null
         lastCanonicalFrameAtMs = null
+        val oldCollection = collectionJob
+        collectionJob = null
+        mutableState.emit(stoppedState)
+        oldCollection?.cancel()
+        Log.d("TelemetryTrip", "stopTrip(): completed sessionId=$sessionId expectedBatches=$expectedBatches finalFlush=true")
 
-        scope.launch {
-            try {
-                Log.d("TelemetryTrip", "stopTrip(): background final flush started sessionId=$sessionId")
-                flushNowForState(finishingState, now)
-                Log.d("TelemetryTrip", "stopTrip(): background final flush completed sessionId=$sessionId")
-            } catch (t: Throwable) {
-                Log.e("TelemetryTrip", "stopTrip(): background final flush failed sessionId=$sessionId", t)
-            } finally {
-                latestActivity = null
-                latestPedometer = null
-                latestAltimeter = null
-                latestScreenInteraction = null
-
-                try {
-                    Log.d("TelemetryTrip", "stopTrip(): resetting batch sequence sessionId=$sessionId")
-                    batchSequenceStore.reset()
-                } catch (t: Throwable) {
-                    Log.e("TelemetryTrip", "stopTrip(): batch sequence reset failed sessionId=$sessionId", t)
-                }
-            }
-        }
-
-        Log.d(
-            "TelemetryTrip",
-            "stopTrip(): completed sessionId=$sessionId finishUiState=$finalUiState pendingFinish=$finalPendingFinish backgroundFinalFlush=true"
-        )
     }
 
 
@@ -735,13 +738,14 @@ class TelemetryOrchestrator(
 
 
     suspend fun recordActivitySample(sample: ActivitySample) {
-        latestActivity = sample
-        batchBuilder.addActivitySample(sample)
-
-        val updated = state.value.copy(lastSampleAt = sample.timestamp)
-        mutableState.emit(updated)
-        runtimeStateStore.save(updated)
-
+        recordingMutex.withLock {
+            if (state.value.telemetryMode != TelemetryMode.COLLECTING) return
+            latestActivity = sample
+            batchBuilder.addActivitySample(sample)
+            val updated = state.value.copy(lastSampleAt = sample.timestamp)
+            mutableState.emit(updated)
+            runtimeStateStore.save(updated)
+        }
         maybeAutoFinishManualTrip(sample)
     }
 
@@ -787,19 +791,25 @@ class TelemetryOrchestrator(
         }
     }
 
-    suspend fun recordPedometerSample(sample: PedometerSample) {
-        latestPedometer = sample
-        batchBuilder.addPedometerSample(sample)
+    suspend fun recordPedometerSample(sample: PedometerSample): Unit = recordingMutex.withLock {
+        if (state.value.telemetryMode == TelemetryMode.COLLECTING) {
+            latestPedometer = sample
+            batchBuilder.addPedometerSample(sample)
+        }
     }
 
-    suspend fun recordAltimeterSample(sample: AltimeterSample) {
-        latestAltimeter = sample
-        batchBuilder.addAltimeterSample(sample)
+    suspend fun recordAltimeterSample(sample: AltimeterSample): Unit = recordingMutex.withLock {
+        if (state.value.telemetryMode == TelemetryMode.COLLECTING) {
+            latestAltimeter = sample
+            batchBuilder.addAltimeterSample(sample)
+        }
     }
 
-    suspend fun recordScreenInteractionSample(sample: ScreenInteractionSample) {
-        latestScreenInteraction = sample
-        batchBuilder.addScreenInteractionSample(sample)
+    suspend fun recordScreenInteractionSample(sample: ScreenInteractionSample): Unit = recordingMutex.withLock {
+        if (state.value.telemetryMode == TelemetryMode.COLLECTING) {
+            latestScreenInteraction = sample
+            batchBuilder.addScreenInteractionSample(sample)
+        }
     }
 
     private suspend fun startSourcesIfNeeded() {
@@ -832,9 +842,13 @@ class TelemetryOrchestrator(
             }.launchIn(this)
 
             locationSource.fixes.onEach { fix ->
-                updateDistance(fix)
-                latestLocation = fix
-                updateRuntimeLocationState(fix)
+                recordingMutex.withLock {
+                    if (state.value.telemetryMode == TelemetryMode.COLLECTING) {
+                        updateDistance(fix)
+                        latestLocation = fix
+                        updateRuntimeLocationState(fix)
+                    }
+                }
             }.launchIn(this)
 
             headingSource?.samples?.onEach { sample ->
@@ -877,7 +891,7 @@ class TelemetryOrchestrator(
         return true
     }
 
-    private suspend fun onCanonicalFrameTick(now: Instant) {
+    private suspend fun onCanonicalFrameTick(now: Instant): Unit = recordingMutex.withLock {
         val current = state.value
         if (current.telemetryMode != TelemetryMode.COLLECTING) return
 

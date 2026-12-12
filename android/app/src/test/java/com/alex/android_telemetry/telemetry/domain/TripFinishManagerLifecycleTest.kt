@@ -108,13 +108,13 @@ class TripFinishManagerLifecycleTest {
 
         assertTrue(result is TripFinishResult.Queued)
         assertEquals(1, api.finishCalls)
-        assertEquals(2, scheduler.scheduleCalls)
+        assertEquals(1, scheduler.scheduleCalls)
 
         val pending = store.getBySessionId("session-1")
         requireNotNull(pending)
 
         assertFalse(pending.queuedBecauseNoDeliveredBatches)
-        assertEquals(0, pending.retryCount)
+        assertEquals(1, pending.retryCount)
         assertTrue(pending.lastError?.contains("HTTP 500") == true)
     }
 
@@ -321,6 +321,46 @@ class TripFinishManagerLifecycleTest {
         assertTrue(secondRecovery.events.isEmpty())
     }
 
+    @Test
+    fun finish_waits_for_tail_and_rejects_incomplete_server_report() = runBlocking {
+        val api = FakeTripApi()
+        val store = FakePendingStore()
+        val stats = FakeDeliveryStats()
+        val scheduler = FakeFinishRetryScheduler()
+        var outstanding = 2
+        var confirmed = 1
+        val manager = TripFinishManager(
+            tripApi = api,
+            pendingStore = store,
+            deliveryStatsStore = stats,
+            finishRetryScheduler = scheduler,
+            pendingBatchesReader = object : PendingTelemetryBatchesReader {
+                override suspend fun countUndeliveredForSession(sessionId: String): Int = outstanding
+                override suspend fun countConfirmedRegularForSession(sessionId: String): Int = confirmed
+            },
+        )
+        stats.setDelivered("session-1", 1)
+        val result = manager.finishTrip(finishCommand().copy(expectedBatchesCount = 3))
+        assertTrue(result is TripFinishResult.Queued)
+        assertEquals(0, api.finishCalls)
+        assertEquals(3, store.getBySessionId("session-1")?.expectedBatchesCount)
+        stats.setDelivered("session-1", 3)
+        assertTrue(manager.retryPendingFinishes().isEmpty())
+        assertEquals(0, api.finishCalls)
+        outstanding = 0
+        // Aggregate ACK counter alone is insufficient.
+        assertTrue(manager.retryPendingFinishes().isEmpty())
+        assertEquals(0, api.finishCalls)
+        confirmed = 3
+        assertTrue(manager.retryPendingFinishes().isEmpty())
+        assertEquals(1, api.finishCalls)
+        assertTrue(store.exists("session-1"))
+        api.reportBatches = 3
+        assertEquals(1, manager.retryPendingFinishes().size)
+        assertEquals(2, api.finishCalls)
+        assertFalse(store.exists("session-1"))
+    }
+
     private fun finishCommand(): FinishCommand {
         return FinishCommand(
             sessionId = "session-1",
@@ -473,6 +513,7 @@ class TripFinishManagerLifecycleTest {
 
     private class FakeTripApi : TripApi {
         var finishCalls: Int = 0
+        var reportBatches: Int = 1
         var lastPending: PendingTripFinishDto? = null
         var failWith: Throwable? = null
 
@@ -489,7 +530,9 @@ class TripFinishManagerLifecycleTest {
                 driverId = pending.driverId,
                 deviceId = pending.deviceId,
                 clientEndedAt = pending.clientEndedAt,
-                batchesCount = 1,
+                batchesCount = reportBatches,
+                batchSeqMax = reportBatches,
+                batchesMissingCount = 0,
                 samplesCount = 10,
                 eventsCount = 0,
                 tripScore = 100.0,

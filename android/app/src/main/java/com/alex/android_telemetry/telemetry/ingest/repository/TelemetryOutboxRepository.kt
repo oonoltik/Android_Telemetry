@@ -204,6 +204,12 @@ class TelemetryOutboxRepository(
     suspend fun countUndeliveredForSession(sessionId: String): Int =
         dao.countUndeliveredForSession(sessionId)
 
+    suspend fun countUnconfirmedRegularForSession(sessionId: String): Int =
+        dao.countUnconfirmedRegularForSession(sessionId)
+
+    suspend fun countConfirmedRegularForSession(sessionId: String): Int =
+        dao.countConfirmedRegularForSession(sessionId)
+
     suspend fun countAll(): Int {
         return dao.countAll()
     }

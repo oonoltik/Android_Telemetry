@@ -184,7 +184,7 @@ class OkHttpTripApi(
                 onUnauthorized()
             }
 
-            if (!response.isSuccessful) {
+            if (!response.isSuccessful || response.code == 202) {
                 Log.e(
                     "TelemetryTrip",
                     "performFinishTrip(): failed sessionId=${pending.sessionId} httpCode=${response.code} route=$route body=${body.take(1200)}"
@@ -229,6 +229,7 @@ class OkHttpTripApi(
             pending.transportMode?.let { put("transport_mode", it) }
             pending.tripDurationSec?.let { put("trip_duration_sec", JsonPrimitive(it)) }
             pending.finishReason?.let { put("finish_reason", it) }
+            pending.expectedBatchesCount?.let { put("expected_batches_count", JsonPrimitive(it)) }
 
             pending.appVersion?.let { put("app_version", it) }
             pending.appBuild?.let { put("app_build", it) }

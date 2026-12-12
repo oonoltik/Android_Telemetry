@@ -19,12 +19,16 @@ import com.alex.android_telemetry.telemetry.trips.storage.PendingTripFinishGatew
 import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryStatsReader
 import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryDrainPriorityGateway
 import kotlinx.datetime.Clock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.exp
 
 interface PendingTelemetryBatchesReader {
     suspend fun countUndeliveredForSession(sessionId: String): Int
+    suspend fun countConfirmedRegularForSession(sessionId: String): Int? = null
 }
 
 class TripFinishManager(
@@ -35,9 +39,43 @@ class TripFinishManager(
     private val pendingBatchesReader: PendingTelemetryBatchesReader? = null,
     private val deliveryDrainPriorityStore: TripDeliveryDrainPriorityGateway? = null,
 ) {
-    suspend fun finishTrip(command: FinishCommand): TripFinishResult {
+    // Each worker builds its own graph; the lock must be process-wide.
+    private companion object {
+        val finishMutex = Mutex()
+    }
+
+    private suspend fun confirmedBatches(sessionId: String, expected: Int?): Int =
+        if (expected != null) {
+            pendingBatchesReader?.countConfirmedRegularForSession(sessionId)
+                ?: deliveryStatsStore.getDeliveredBatches(sessionId)
+        } else {
+            // Legacy pending entries have no trustworthy expected count.
+            deliveryStatsStore.getDeliveredBatches(sessionId)
+        }
+
+    internal fun canFinish(expected: Int?, delivered: Int, unconfirmed: Int): Boolean =
+        delivered > 0 && unconfirmed == 0 &&
+            (expected == null || (expected > 0 && delivered >= expected))
+
+    internal fun reportComplete(pending: PendingTripFinishDto, report: TripReportDto): Boolean {
+        val missing = report.loss?.batchesMissingCount ?: report.batchesMissingCount
+        val maxSeq = report.loss?.batchSeqMax ?: report.batchSeqMax
+        val expected = pending.expectedBatchesCount
+        return report.sessionId == pending.sessionId &&
+            report.deviceId == pending.deviceId && report.driverId == pending.driverId &&
+            !report.clientEndedAt.isNullOrBlank() &&
+            report.batchesCount > 0 && (missing ?: 0) == 0 &&
+            (expected == null || (expected > 0 && report.batchesCount >= expected &&
+                missing == 0 && maxSeq != null && maxSeq >= expected - 1))
+    }
+
+    suspend fun finishTrip(command: FinishCommand): TripFinishResult = finishMutex.withLock {
+        finishTripLocked(command)
+    }
+
+    private suspend fun finishTripLocked(command: FinishCommand): TripFinishResult {
         val pending = buildPending(command)
-        val deliveredBatches = deliveryStatsStore.getDeliveredBatches(command.sessionId)
+        val deliveredBatches = confirmedBatches(command.sessionId, pending.expectedBatchesCount)
         val undeliveredBatches =
             pendingBatchesReader?.countUndeliveredForSession(command.sessionId) ?: 0
 
@@ -46,10 +84,11 @@ class TripFinishManager(
             "finishTrip(): sessionId=${command.sessionId} deliveredBatches=$deliveredBatches queuedBecauseNoDeliveredBatches=${pending.queuedBecauseNoDeliveredBatches} retryCount=${pending.retryCount}"
         )
 
-        if (deliveredBatches <= 0) {
+        if (!canFinish(pending.expectedBatchesCount, deliveredBatches, undeliveredBatches)) {
             val queued = pending.copy(
-                queuedBecauseNoDeliveredBatches = true,
-                lastError = "No delivered ingest batches yet",
+                queuedBecauseNoDeliveredBatches = deliveredBatches <= 0,
+                lastError = if (deliveredBatches <= 0) "No delivered ingest batches yet"
+                    else "Waiting for all expected ingest batches",
             )
 
             pendingStore.upsert(queued)
@@ -63,10 +102,13 @@ class TripFinishManager(
 
             return TripFinishResult.Queued(
                 placeholderReport = queuedReport(command),
-                reason = "waiting_for_first_delivered_batch"
+                reason = if (deliveredBatches <= 0) "waiting_for_first_delivered_batch"
+                    else "waiting_for_all_delivered_batches"
             )
         }
 
+        // Preserve the finish intent even when the network request is cancelled.
+        pendingStore.upsert(pending)
         return try {
             Log.d(
                 "TelemetryTrip",
@@ -81,20 +123,17 @@ class TripFinishManager(
 
             TripFinishResult.Sent(report)
         } catch (t: Throwable) {
-            val failed = pending.copy(
+            if (t is CancellationException) throw t
+            val failed = pendingStore.getBySessionId(pending.sessionId) ?: pending.copy(
                 lastError = t.message,
                 queuedBecauseNoDeliveredBatches = false,
             )
-
-            pendingStore.upsert(failed)
 
             Log.e(
                 "TelemetryTrip",
                 "finishTrip(): send failed, stored pending sessionId=${failed.sessionId} deliveredBatches=$deliveredBatches queuedBecauseNoDeliveredBatches=${failed.queuedBecauseNoDeliveredBatches} retryCount=${failed.retryCount} error=${t.message}",
                 t
             )
-
-            finishRetryScheduler.scheduleImmediate()
 
             TripFinishResult.Queued(
                 placeholderReport = queuedReport(command),
@@ -103,7 +142,7 @@ class TripFinishManager(
         }
     }
 
-    suspend fun performFinishTrip(
+    private suspend fun performFinishTrip(
         pending: PendingTripFinishDto,
         attempt: Int = 0,
         storePendingOnFailure: Boolean = true,
@@ -121,6 +160,7 @@ class TripFinishManager(
 
         return try {
             val report = tripApi.performFinishTrip(pending)
+            check(reportComplete(pending, report)) { "Incomplete or mismatched server trip report" }
 
             Log.d(
                 "TelemetryTrip",
@@ -152,6 +192,7 @@ class TripFinishManager(
 
             report
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             if (storePendingOnFailure) {
                 val updated = pending.copy(
                     retryCount = pending.retryCount + 1,
@@ -180,7 +221,11 @@ class TripFinishManager(
         }
     }
 
-    suspend fun retryPendingFinishes(): List<TripReportDto> {
+    suspend fun retryPendingFinishes(): List<TripReportDto> = finishMutex.withLock {
+        retryPendingFinishesLocked()
+    }
+
+    private suspend fun retryPendingFinishesLocked(): List<TripReportDto> {
         val items = pendingStore.getAll()
         val reports = mutableListOf<TripReportDto>()
 
@@ -190,7 +235,7 @@ class TripFinishManager(
         )
 
         for (item in items) {
-            val deliveredBatches = deliveryStatsStore.getDeliveredBatches(item.sessionId)
+            val deliveredBatches = confirmedBatches(item.sessionId, item.expectedBatchesCount)
             val undeliveredBatches =
                 pendingBatchesReader?.countUndeliveredForSession(item.sessionId) ?: 0
 
@@ -199,7 +244,7 @@ class TripFinishManager(
                 "retryPendingFinishes(): inspecting sessionId=${item.sessionId} deliveredBatches=$deliveredBatches queuedBecauseNoDeliveredBatches=${item.queuedBecauseNoDeliveredBatches} retryCount=${item.retryCount}"
             )
 
-            if (deliveredBatches <= 0) {
+            if (!canFinish(item.expectedBatchesCount, deliveredBatches, undeliveredBatches)) {
                 Log.d(
                     "TelemetryTrip",
                     "retryPendingFinishes(): skipped sessionId=${item.sessionId} deliveredBatches=$deliveredBatches queuedBecauseNoDeliveredBatches=${item.queuedBecauseNoDeliveredBatches} retryCount=${item.retryCount}"
@@ -216,6 +261,7 @@ class TripFinishManager(
             }.onSuccess { report ->
                 reports += report
             }.onFailure {
+                if (it is CancellationException) throw it
                 pendingStore.markAttempt(
                     sessionId = item.sessionId,
                     attemptedAt = Clock.System.now().toString(),
@@ -233,7 +279,11 @@ class TripFinishManager(
         return reports
     }
 
-    suspend fun retryPendingFinishForSession(sessionId: String): TripReportDto? {
+    suspend fun retryPendingFinishForSession(sessionId: String): TripReportDto? = finishMutex.withLock {
+        retryPendingFinishForSessionLocked(sessionId)
+    }
+
+    private suspend fun retryPendingFinishForSessionLocked(sessionId: String): TripReportDto? {
         val item = pendingStore.getBySessionId(sessionId)
 
         if (item == null) {
@@ -244,7 +294,7 @@ class TripFinishManager(
             return null
         }
 
-        val deliveredBatches = deliveryStatsStore.getDeliveredBatches(sessionId)
+        val deliveredBatches = confirmedBatches(sessionId, item.expectedBatchesCount)
         val undeliveredBatches =
             pendingBatchesReader?.countUndeliveredForSession(sessionId) ?: 0
 
@@ -253,7 +303,7 @@ class TripFinishManager(
             "retryPendingFinishForSession(): inspecting sessionId=$sessionId deliveredBatches=$deliveredBatches undeliveredBatches=$undeliveredBatches queuedBecauseNoDeliveredBatches=${item.queuedBecauseNoDeliveredBatches} retryCount=${item.retryCount}"
         )
 
-        if (deliveredBatches <= 0) {
+        if (!canFinish(item.expectedBatchesCount, deliveredBatches, undeliveredBatches)) {
             Log.d(
                 "TelemetryTrip",
                 "retryPendingFinishForSession(): skipped sessionId=$sessionId deliveredBatches=$deliveredBatches"
@@ -268,6 +318,7 @@ class TripFinishManager(
                 storePendingOnFailure = true,
             )
         }.onFailure {
+            if (it is CancellationException) throw it
             pendingStore.markAttempt(
                 sessionId = item.sessionId,
                 attemptedAt = Clock.System.now().toString(),
@@ -313,6 +364,7 @@ class TripFinishManager(
             transportMode = command.transportMode,
             tripDurationSec = command.tripDurationSec?.let { NumericSanitizer.metric(it) },
             finishReason = command.finishReason,
+            expectedBatchesCount = command.expectedBatchesCount,
             clientMetrics = safeMetrics,
             tripSummary = tripSummary,
             tripMetricsRaw = tripMetricsRaw,

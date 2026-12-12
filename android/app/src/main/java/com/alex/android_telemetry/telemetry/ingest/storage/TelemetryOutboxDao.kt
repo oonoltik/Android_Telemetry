@@ -195,6 +195,31 @@ interface TelemetryOutboxDao {
     @Query("SELECT COUNT(*) FROM telemetry_outbox")
     suspend fun countAll(): Int
 
+    // Terminal/auth failures are not confirmed deliveries.
+    @Query("""
+        SELECT COUNT(*) FROM telemetry_outbox
+        WHERE session_id = :sessionId AND batch_id NOT LIKE 'crash_event_%'
+          AND status != :sentStatus
+    """)
+    suspend fun countUnconfirmedRegularForSession(
+        sessionId: String,
+        sentStatus: String = TelemetryOutboxStatus.SENT,
+    ): Int
+
+    // Room is the durable source of acknowledged batch sequences, even if
+    // the process died before its separate delivery-stat counter was updated.
+    @Query("""
+        SELECT COUNT(DISTINCT batch_seq) FROM telemetry_outbox
+        WHERE session_id = :sessionId AND batch_id NOT LIKE 'crash_event_%'
+          AND status = :sentStatus
+    """)
+    suspend fun countConfirmedRegularForSession(
+        sessionId: String,
+        sentStatus: String = TelemetryOutboxStatus.SENT,
+    ): Int
+
+
+
     @Query(
         """
         SELECT COUNT(*) FROM telemetry_outbox

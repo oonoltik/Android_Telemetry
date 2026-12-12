@@ -84,7 +84,12 @@ class TelemetryDeliveryWorker(
                 "runOnce finished"
             )
 
-            Result.success()
+            // The run limit is a scheduling boundary, not a drained queue.
+            if (TelemetryDeliveryScheduler.DRAIN_RECHECK_TAG in tags) Result.retry()
+            else {
+                TelemetryDeliveryScheduler(applicationContext).scheduleDrainRecheck()
+                Result.success()
+            }
         }.getOrElse {
             if (it is CancellationException) throw it
             Log.e(

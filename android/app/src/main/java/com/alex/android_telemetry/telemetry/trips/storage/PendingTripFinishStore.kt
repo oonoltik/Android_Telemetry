@@ -171,9 +171,9 @@ class PendingTripFinishStore(
             items
         )
 
-        prefs.edit()
-            .putString(KEY_ITEMS, raw)
-            .apply()
+        check(prefs.edit().putString(KEY_ITEMS, raw).commit()) {
+            "Pending trip finish could not be persisted"
+        }
     }
 
     private companion object {

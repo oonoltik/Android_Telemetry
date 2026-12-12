@@ -129,8 +129,10 @@ class TelemetryDeliveryGraph(
                 finishRetryScheduler = finishRetryScheduler,
                 pendingBatchesReader = object : PendingTelemetryBatchesReader {
                     override suspend fun countUndeliveredForSession(sessionId: String): Int {
-                        return repository.countUndeliveredForSession(sessionId)
+                        return repository.countUnconfirmedRegularForSession(sessionId)
                     }
+                    override suspend fun countConfirmedRegularForSession(sessionId: String): Int =
+                        repository.countConfirmedRegularForSession(sessionId)
                 },
                 deliveryDrainPriorityStore = deliveryDrainPriorityStore,
             )

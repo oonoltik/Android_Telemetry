@@ -76,6 +76,7 @@ data class PendingTripFinishDto(
     @SerialName("transport_mode") val transportMode: String? = null,
     @SerialName("trip_duration_sec") val tripDurationSec: Double? = null,
     @SerialName("finish_reason") val finishReason: String? = null,
+    @SerialName("expected_batches_count") val expectedBatchesCount: Int? = null,
 
     @SerialName("client_metrics") val clientMetrics: ClientTripMetricsDto? = null,
     @SerialName("trip_summary") val tripSummary: TripSummaryPayloadDto? = null,
@@ -107,6 +108,7 @@ data class FinishCommand(
     @SerialName("transport_mode") val transportMode: String? = null,
     @SerialName("trip_duration_sec") val tripDurationSec: Double? = null,
     @SerialName("finish_reason") val finishReason: String? = null,
+    @SerialName("expected_batches_count") val expectedBatchesCount: Int? = null,
     @SerialName("client_metrics") val clientMetrics: ClientTripMetricsDto? = null,
     @SerialName("trip_summary") val tripSummary: TripSummaryPayloadDto? = null,
     @SerialName("trip_metrics_raw") val tripMetricsRaw: TripMetricsRawDto? = null,
@@ -156,6 +158,12 @@ data class DriverHomeResponseDto(
     @SerialName("recent_trip_scores") val recentTripScores: List<Double> = emptyList(),
     @SerialName("recent_trip_colors") val recentTripColors: List<String> = emptyList(),
     @SerialName("trips_to_unlock_percentile") val tripsToUnlockPercentile: Int,
+)
+
+@Serializable
+data class TripReportLossDto(
+    @SerialName("batch_seq_max") val batchSeqMax: Int? = null,
+    @SerialName("batches_missing_count") val batchesMissingCount: Int? = null,
 )
 
 @Serializable
@@ -211,6 +219,7 @@ data class TripReportDto(
     @SerialName("batch_seq_max") val batchSeqMax: Int? = null,
     @SerialName("batches_missing_count") val batchesMissingCount: Int? = null,
     @SerialName("batches_missing_seqs") val batchesMissingSeqs: String? = null,
+    @SerialName("loss") val loss: TripReportLossDto? = null,
 
     @SerialName("gps_points") val gpsPoints: Int? = null,
     @SerialName("gps_1hz_points") val gps1HzPoints: Int? = null,
