@@ -101,7 +101,13 @@
 <string name="trips_archive_empty_title">No trips yet</string>
 <string name="trips_archive_empty_caption">After a trip is completed, it will appear here.</string>
 <string name="trips_archive_empty_report_caption">After a trip is completed and the report is generated, it will appear here.</string>
-<string name="trips_archive_header">Archive of trips longer than 0.3 km.</string>
+<string name="trips_archive_header">Trip history</string>
+<string name="trips_archive_all">All</string>
+<string name="trips_archive_long">Over 0.3 km</string>
+<string name="trips_archive_more">Load more</string>
+<string name="trips_archive_no_score">Not scored</string>
+<string name="trips_archive_samples_count">Measurements: %1$d</string>
+<string name="trips_archive_filter_unavailable">This archive filter is not available on the server yet.</string>
 <string name="trips_archive_loading_caption">Fetching recent trips.</string>
 <string name="trips_archive_recent_title">Recent trips</string>
 <string name="trips_archive_found_count">Trips found: %1$d</string>

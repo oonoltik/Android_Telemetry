@@ -133,12 +133,17 @@ data class TripSummaryDto(
     @SerialName("avg_speed_kmh") val avgSpeedKmh: Double? = null,
     @SerialName("driving_mode") val drivingMode: String? = null,
     @SerialName("trip_duration_sec") val tripDurationSec: Double? = null,
+    @SerialName("samples_count") val samplesCount: Int? = null,
+    @SerialName("batches_count") val batchesCount: Int? = null,
+    @SerialName("events_count") val eventsCount: Int? = null,
 )
 
 @Serializable
 data class RecentTripsResponseDto(
     @SerialName("status") val status: String,
     @SerialName("trips") val trips: List<TripSummaryDto>,
+    @SerialName("archive_filter") val archiveFilter: String? = null,
+    @SerialName("offset") val offset: Int? = null,
 )
 
 @Serializable

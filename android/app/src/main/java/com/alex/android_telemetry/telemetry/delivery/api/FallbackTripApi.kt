@@ -42,10 +42,12 @@ class FallbackTripApi(
         deviceId: String,
         driverId: String,
         limit: Int,
+        archiveFilter: String?,
+        offset: Int,
     ): List<TripSummaryDto> {
         return tryPrimaryThenFallback(
-            primaryCall = { primary.fetchRecentTrips(deviceId, driverId, limit) },
-            fallbackCall = { fallback.fetchRecentTrips(deviceId, driverId, limit) },
+            primaryCall = { primary.fetchRecentTrips(deviceId, driverId, limit, archiveFilter, offset) },
+            fallbackCall = { fallback.fetchRecentTrips(deviceId, driverId, limit, archiveFilter, offset) },
         )
     }
 

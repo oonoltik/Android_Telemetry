@@ -26,6 +26,8 @@ class OkHttpTripApi(
         deviceId: String,
         driverId: String,
         limit: Int,
+        archiveFilter: String?,
+        offset: Int,
     ): List<TripSummaryDto> = withContext(Dispatchers.IO) {
         val bearer = authTokenProvider(deviceId)
 
@@ -33,6 +35,12 @@ class OkHttpTripApi(
             .buildUpon()
             .appendQueryParameter("driver_id", driverId)
             .appendQueryParameter("limit", limit.coerceIn(1, 30).toString())
+            .apply {
+                if (archiveFilter != null) {
+                    appendQueryParameter("archive_filter", archiveFilter)
+                    appendQueryParameter("offset", offset.coerceAtLeast(0).toString())
+                }
+            }
             .build()
 
         Log.d("TelemetryTrip", "fetchRecentTrips(): route=${uri} driverId=$driverId")
@@ -58,7 +66,11 @@ class OkHttpTripApi(
                     message = "fetchRecentTrips failed: HTTP ${response.code}: $body",
                 )
             }
-            json.decodeFromString(RecentTripsResponseDto.serializer(), body).trips
+            val decoded = json.decodeFromString(RecentTripsResponseDto.serializer(), body)
+            if (archiveFilter != null && (decoded.archiveFilter != archiveFilter || decoded.offset != offset)) {
+                throw IllegalStateException("archive_filter_unsupported")
+            }
+            decoded.trips
         }
     }
 

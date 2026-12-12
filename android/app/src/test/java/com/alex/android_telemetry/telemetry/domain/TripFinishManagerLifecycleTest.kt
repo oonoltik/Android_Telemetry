@@ -544,6 +544,8 @@ class TripFinishManagerLifecycleTest {
             deviceId: String,
             driverId: String,
             limit: Int,
+            archiveFilter: String?,
+            offset: Int,
         ): List<TripSummaryDto> = emptyList()
 
         override suspend fun fetchDriverHome(

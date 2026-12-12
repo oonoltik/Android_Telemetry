@@ -21,6 +21,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -74,28 +75,44 @@ fun TripsArchiveScreen(
     var loading by remember { mutableStateOf(false) }
     var loadedOnce by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var archiveFilter by remember { mutableStateOf("distance") }
+    var nextOffset by remember { mutableIntStateOf(0) }
+    var hasMore by remember { mutableStateOf(false) }
+    var loadGeneration by remember { mutableIntStateOf(0) }
 
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    fun loadArchive() {
+    fun loadArchive(append: Boolean = false) {
+        if (append && (loading || !hasMore)) return
+        if (!append) { trips = emptyList(); nextOffset = 0; hasMore = false; loadedOnce = false }
+        val generation = ++loadGeneration
+        val offset = nextOffset
+        val filter = archiveFilter
+        loading = true
+        error = null
         scope.launch {
-            loading = true
-            error = null
 
             try {
-                trips = tripApi.fetchRecentTrips(
+                val page = tripApi.fetchRecentTrips(
                     deviceId = deviceId,
                     driverId = driverId,
                     limit = 30,
+                    archiveFilter = filter,
+                    offset = offset,
                 )
+                if (generation != loadGeneration) return@launch
+                trips = (trips + page).distinctBy { it.sessionId }
+                nextOffset = offset + page.size
+                hasMore = page.size == 30
                 loadedOnce = true
             } catch (t: Throwable) {
-                trips = emptyList()
-                error = localizedArchiveError(context, t)
+                if (generation != loadGeneration) return@launch
+                if (!append) trips = emptyList()
+                error = if (t.message == "archive_filter_unsupported") context.getString(R.string.trips_archive_filter_unavailable) else localizedArchiveError(context, t)
                 loadedOnce = true
             } finally {
-                loading = false
+                if (generation == loadGeneration) loading = false
             }
         }
     }
@@ -135,6 +152,10 @@ fun TripsArchiveScreen(
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         ArchiveHeader(onBack = onBack)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = archiveFilter == "all", onClick = { if (archiveFilter != "all") { archiveFilter = "all"; loadArchive() } }, label = { Text(stringResource(R.string.trips_archive_all)) })
+            FilterChip(selected = archiveFilter == "distance", onClick = { if (archiveFilter != "distance") { archiveFilter = "distance"; loadArchive() } }, label = { Text(stringResource(R.string.trips_archive_long)) })
+        }
 
         when {
             loading && !loadedOnce -> {
@@ -165,6 +186,7 @@ fun TripsArchiveScreen(
                     trips = trips,
                     onOpen = { selectedTrip = it },
                 )
+                if (hasMore) TextButton(onClick = { loadArchive(append = true) }, enabled = !loading) { Text(stringResource(R.string.trips_archive_more)) }
             }
         }
     }
@@ -247,9 +269,9 @@ private fun ArchiveTripRow(
     showDivider: Boolean,
     onOpen: () -> Unit,
 ) {
-    val score = trip.scoreV2 ?: trip.tripScore
+    val score = trip.scoreV2
     val dateText = formatArchiveDate(
-        trip.receivedEndedAt ?: trip.clientEndedAt ?: trip.receivedStartedAt ?: trip.clientStartedAt,
+        trip.clientEndedAt ?: trip.receivedEndedAt ?: trip.receivedStartedAt ?: trip.clientStartedAt,
     )
 
     Column(
@@ -292,7 +314,7 @@ private fun ArchiveTripRow(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = stringResource(R.string.trips_archive_score_format, formatScoreTwoDecimals(score)),
+                        text = if (score == null) stringResource(R.string.trips_archive_no_score) else stringResource(R.string.trips_archive_score_format, formatScoreTwoDecimals(score)),
                         color = Color(0xFF8E8E93),
                         fontSize = 14.sp,
                     )
@@ -308,6 +330,15 @@ private fun ArchiveTripRow(
                         color = Color(0xFF8E8E93),
                         fontSize = 14.sp,
                     )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    trip.tripDurationSec?.takeIf { it.isFinite() && it >= 0 }?.let {
+                        val seconds = it.toLong()
+                        Text("%d:%02d".format(seconds / 60, seconds % 60), color = Color(0xFF8E8E93), fontSize = 12.sp)
+                    }
+                    trip.samplesCount?.let {
+                        Text(stringResource(R.string.trips_archive_samples_count, it), color = Color(0xFF8E8E93), fontSize = 12.sp)
+                    }
                 }
             }
 

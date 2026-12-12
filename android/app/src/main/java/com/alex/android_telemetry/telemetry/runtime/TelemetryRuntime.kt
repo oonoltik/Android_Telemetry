@@ -168,8 +168,7 @@ class TelemetryOrchestrator(
     // Raw gyro/location callbacks update the latest snapshots but never create frames.
     private var lastCanonicalFrameAtMs: Long? = null
 
-    private var manualNonAutomotiveSinceMs: Long? = null
-    private var manualAutoStoppingNow: Boolean = false
+    private val manualFinishEvidence = ManualFinishEvidence()
 
     private var collectionJob: Job? = null
     private val flushMutex = Mutex()
@@ -396,8 +395,7 @@ class TelemetryOrchestrator(
 
         tripMetricsAccumulator.reset()
 
-        manualNonAutomotiveSinceMs = null
-        manualAutoStoppingNow = false
+        manualFinishEvidence.reset()
 
         val started = stateMachine.start(mode, now).copy(dayMonitoringEnabled = current.dayMonitoringEnabled)
         mutableState.emit(started)
@@ -434,11 +432,14 @@ class TelemetryOrchestrator(
         }
     }
 
-    suspend fun stopTrip(reason: FinishReason, now: Instant = kotlinx.datetime.Clock.System.now()) {
-        Log.d("TelemetryTrip", "stopTrip() CALLED")
+    suspend fun stopTrip(reason: FinishReason, now: Instant = kotlinx.datetime.Clock.System.now()) =
+        finishTripInternal(reason, now, null, null)
 
-        manualNonAutomotiveSinceMs = null
-        manualAutoStoppingNow = false
+    private suspend fun finishTripInternal(
+        reason: FinishReason, now: Instant, expectedSessionId: String?,
+        manualDecision: ManualFinishEvidence.Decision?,
+    ) {
+        Log.d("TelemetryTrip", "stopTrip() CALLED")
 
         val current = state.value
         val sessionId = current.sessionId
@@ -459,7 +460,9 @@ class TelemetryOrchestrator(
         // Freeze after the in-progress canonical frame and its enqueue.
         val finishingState = recordingMutex.withLock {
             val latest = state.value
-            if (latest.sessionId != sessionId || latest.telemetryMode == TelemetryMode.FINISHING) return
+            if (latest.sessionId != sessionId || latest.telemetryMode == TelemetryMode.FINISHING ||
+                (expectedSessionId != null && latest.sessionId != expectedSessionId)) return
+            manualFinishEvidence.reset()
             stateMachine.finish(latest, now).also {
                 mutableState.emit(it)
                 runtimeStateStore.save(it)
@@ -533,7 +536,14 @@ class TelemetryOrchestrator(
                 tripSummary = null,
                 tripMetricsRaw = null,
                 deviceContext = null,
-                tailActivityContext = null,
+                tailActivityContext = manualDecision?.let { decision ->
+                    kotlinx.serialization.json.buildJsonObject {
+                        put("manual_finish_activity", kotlinx.serialization.json.JsonPrimitive(decision.activity.name.lowercase()))
+                        if (decision.activity != ManualFinishEvidence.Activity.STATIONARY) {
+                            put("non_driving_tail_started_at", kotlinx.serialization.json.JsonPrimitive(decision.since.toString()))
+                        }
+                    }
+                },
             )
 
             when (val finishResult = tripRepository.finishTrip(command)) {
@@ -741,53 +751,11 @@ class TelemetryOrchestrator(
         recordingMutex.withLock {
             if (state.value.telemetryMode != TelemetryMode.COLLECTING) return
             latestActivity = sample
+            if (state.value.trackingMode == TrackingMode.SINGLE_TRIP) manualFinishEvidence.observeActivity(sample)
             batchBuilder.addActivitySample(sample)
             val updated = state.value.copy(lastSampleAt = sample.timestamp)
             mutableState.emit(updated)
             runtimeStateStore.save(updated)
-        }
-        maybeAutoFinishManualTrip(sample)
-    }
-
-    private suspend fun maybeAutoFinishManualTrip(sample: ActivitySample) {
-        val current = state.value
-
-        if (current.telemetryMode != TelemetryMode.COLLECTING) return
-        if (current.trackingMode != TrackingMode.SINGLE_TRIP) return
-        if (manualAutoStoppingNow) return
-
-        val speedKmh = (latestLocation?.speedMS ?: 0.0) * 3.6
-        val dominant = sample.dominant ?: "unknown"
-        val nowMs = sample.timestamp.toEpochMilliseconds()
-
-        if (speedKmh > 7.0) {
-            manualNonAutomotiveSinceMs = null
-            return
-        }
-
-        if (dominant == "automotive") {
-            manualNonAutomotiveSinceMs = null
-            return
-        }
-
-        val startedAt = manualNonAutomotiveSinceMs
-        if (startedAt == null) {
-            manualNonAutomotiveSinceMs = nowMs
-            return
-        }
-
-        val elapsedSec = (nowMs - startedAt) / 1000.0
-
-        if (elapsedSec >= 150.0 && speedKmh < 5.0) {
-            manualAutoStoppingNow = true
-            manualNonAutomotiveSinceMs = null
-
-            Log.d(
-                "TelemetryTrip",
-                "manualAutoFinish(): nonAutomotive=${elapsedSec.toInt()}s speedKmh=%.1f -> stopTrip".format(speedKmh)
-            )
-
-            stopTrip(FinishReason.AUTO_STOP, sample.timestamp)
         }
     }
 
@@ -842,12 +810,19 @@ class TelemetryOrchestrator(
             }.launchIn(this)
 
             locationSource.fixes.onEach { fix ->
-                recordingMutex.withLock {
-                    if (state.value.telemetryMode == TelemetryMode.COLLECTING) {
-                        updateDistance(fix)
-                        latestLocation = fix
-                        updateRuntimeLocationState(fix)
-                    }
+                val candidate = recordingMutex.withLock {
+                    val current = state.value
+                    if (current.telemetryMode != TelemetryMode.COLLECTING) return@withLock null
+                    updateDistance(fix)
+                    latestLocation = fix
+                    updateRuntimeLocationState(fix)
+                    if (current.trackingMode == TrackingMode.SINGLE_TRIP && current.sessionId != null) {
+                        manualFinishEvidence.observeFix(fix, kotlinx.datetime.Clock.System.now())?.let { current.sessionId to it }
+                    } else null
+                }
+                candidate?.let { (session, decision) ->
+                    Log.d("TelemetryTrip", "manualAutoFinish(): confirmed activity=${decision.activity} thresholdMs=${decision.activity.thresholdMs}")
+                    finishTripInternal(FinishReason.AUTO_STOP, kotlinx.datetime.Clock.System.now(), session, decision)
                 }
             }.launchIn(this)
 
