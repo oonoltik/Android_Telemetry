@@ -249,6 +249,91 @@ final class SensorManager: NSObject, ObservableObject {
     private var timelineEvents: [TelemetryEvent] = []
     private let timelineRetentionSec: TimeInterval = 180
     
+    struct LocalMonitoringBinding: Codable, Equatable {
+        let deviceID: String
+        let driverID: String
+        let verifiedAt: Date
+
+        func permits(device: String, driver: String, now: Date) -> Bool {
+            let age = now.timeIntervalSince(verifiedAt)
+            return !device.isEmpty && !driver.isEmpty &&
+                deviceID == device && driverID == driver && age >= 0 && age <= 7 * 86400
+        }
+    }
+
+    private let localBindingKey = "local_monitor_driver_binding_v1"
+    private let localBindingRevokedKey = "local_monitor_driver_binding_revoked_v1"
+    @Published private var localMonitoringBinding: LocalMonitoringBinding?
+    private var verifiedCandidateBinding: LocalMonitoringBinding?
+    private var localBindingEpoch = UUID()
+    private var localBindingLoaded = false
+
+    // A previous server confirmation allows local automatic recording only.
+    // Uploads still use the existing bearer and server-side authorization.
+    var canRecordAutomaticTripLocally: Bool {
+        guard driverAuthState != .passwordRequired,
+              let binding = localMonitoringBinding else { return false }
+        return binding.permits(device: deviceId, driver: driverId, now: Date())
+    }
+
+    func restoreLocalMonitoringBindingIfNeeded() {
+        guard !localBindingLoaded, !deviceId.isEmpty else { return }
+        if UserDefaults.standard.bool(forKey: localBindingRevokedKey) {
+            localBindingLoaded = true
+            return
+        }
+        do {
+            if let data = try KeychainStore.shared.readExisting(localBindingKey) {
+                let binding = try JSONDecoder().decode(LocalMonitoringBinding.self, from: data)
+                if binding.deviceID == deviceId && binding.driverID == driverId {
+                    localMonitoringBinding = binding
+                } else {
+                    invalidateLocalMonitoringBinding()
+                }
+            }
+            localBindingLoaded = true
+        } catch {
+            FileLogger.shared.log("[MONITOR] local binding unavailable; retry on system wake")
+        }
+    }
+
+    private func rememberVerifiedMonitoringBinding(device: String, driver: String, epoch: UUID) {
+        guard epoch == localBindingEpoch, device == deviceId,
+              !driver.isEmpty, !device.isEmpty else { return }
+        let binding = LocalMonitoringBinding(deviceID: device, driverID: driver, verifiedAt: Date())
+        if driver != driverId {
+            // A successful check of a different account is only a candidate.
+            // It becomes usable if the user subsequently selects that exact account.
+            verifiedCandidateBinding = binding
+            return
+        }
+        persistVerifiedMonitoringBinding(binding)
+    }
+
+    private func persistVerifiedMonitoringBinding(_ binding: LocalMonitoringBinding) {
+        do {
+            try KeychainStore.shared.set(JSONEncoder().encode(binding), for: localBindingKey)
+            UserDefaults.standard.removeObject(forKey: localBindingRevokedKey)
+            localMonitoringBinding = binding
+            localBindingLoaded = true
+        } catch {
+            // A live authenticated driver can still be recorded in this process.
+            // No offline entitlement is invented across a subsequent process death.
+            localMonitoringBinding = binding
+            FileLogger.shared.log("[MONITOR] verified binding not persisted")
+        }
+    }
+
+    private func invalidateLocalMonitoringBinding() {
+        localBindingEpoch = UUID()
+        localMonitoringBinding = nil
+        verifiedCandidateBinding = nil
+        localBindingLoaded = true
+        // Fail closed on the next launch even if Keychain deletion is deferred.
+        UserDefaults.standard.set(true, forKey: localBindingRevokedKey)
+        KeychainStore.shared.delete(localBindingKey)
+    }
+
     // MARK: - DriverId enforcement
     /// DriverId is mandatory. If empty — app must block Start and show onboarding.
     /// Server must never receive anon_* driver ids.
@@ -316,17 +401,23 @@ final class SensorManager: NSObject, ObservableObject {
         )
     }
 
-    private func loadOrCreateAutoDriverPassword() -> String {
-        if let data = KeychainStore.shared.get(autoDriverPasswordKey),
-           let stored = String(data: data, encoding: .utf8),
-           !stored.isEmpty {
+    private func loadOrCreateAutoDriverPassword() throws -> String {
+        // A locked Keychain must not be interpreted as a missing credential.
+        if let data = try KeychainStore.shared.readExisting(autoDriverPasswordKey) {
+            guard let stored = String(data: data, encoding: .utf8), !stored.isEmpty else {
+                throw NSError(domain: "Driver", code: -14)
+            }
             return stored
         }
 
         let generated = UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.prefix(8)
         let password = String(generated)
-        try? KeychainStore.shared.set(Data(password.utf8), for: autoDriverPasswordKey)
+        try KeychainStore.shared.set(Data(password.utf8), for: autoDriverPasswordKey)
         return password
+    }
+
+    var isSelectedAutomaticDriver: Bool {
+        !deviceId.isEmpty && isAutoDriverId(driverId)
     }
 
     @MainActor
@@ -346,35 +437,36 @@ final class SensorManager: NSObject, ObservableObject {
 
         let trimmed = await MainActor.run { self.driverId.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard !trimmed.isEmpty else {
+            self.driverAuthState = .unknown
             throw NSError(domain: "Driver", code: -10, userInfo: [NSLocalizedDescriptionKey: "driver id missing after bootstrap"])
         }
 
+        let bootstrapDevice = deviceId
         do {
             let res = try await prepareDriverId(trimmed)
+            guard bootstrapDevice == deviceId, trimmed == driverId else { return }
             switch res.status {
             case .knownDevice:
-                await setDriverAuthorized(true)
                 return
 
             case .newDriver:
-                if isAutoDriverId(trimmed) {
-                    let password = loadOrCreateAutoDriverPassword()
+                if isAutoDriverId(trimmed), UIApplication.shared.applicationState == .active {
+                    let password = try loadOrCreateAutoDriverPassword()
                     try await registerDriverId(trimmed, password: password)
-                    await setDriverAuthorized(true)
                     return
                 }
                 throw NSError(domain: "Driver", code: -11, userInfo: [NSLocalizedDescriptionKey: "interactive setup required"])
 
             case .needPassword:
-                if isAutoDriverId(trimmed) {
-                    let password = loadOrCreateAutoDriverPassword()
+                if isAutoDriverId(trimmed), UIApplication.shared.applicationState == .active {
+                    let password = try loadOrCreateAutoDriverPassword()
                     try await loginDriverId(trimmed, password: password)
-                    await setDriverAuthorized(true)
                     return
                 }
                 throw NSError(domain: "Driver", code: -12, userInfo: [NSLocalizedDescriptionKey: "interactive setup required"])
             }
         } catch {
+            guard bootstrapDevice == deviceId, trimmed == driverId else { return }
             let ns = error as NSError
             let authNetworkError = ns.domain == "AuthManager" || ns.domain == NSURLErrorDomain
             let backendUnavailable = ns.localizedDescription.lowercased().contains("unreachable") ||
@@ -417,6 +509,7 @@ final class SensorManager: NSObject, ObservableObject {
 
     @MainActor
     func setDriverAuthorized(_ ok: Bool) {
+        if !ok { invalidateLocalMonitoringBinding() }
         self.isDriverAuthorizedOnThisDevice = ok
         self.driverAuthState = ok ? .authorized : .passwordRequired
         if ok {
@@ -443,19 +536,37 @@ final class SensorManager: NSObject, ObservableObject {
             throw NSError(domain: "Driver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Driver ID is empty"])
         }
 
-        let status = try await NetworkManager.shared.driverPrepare(deviceId: self.deviceId, driverId: trimmed)
+        let verifiedDevice = deviceId
+        let bindingEpoch = localBindingEpoch
+        let status: String
+        do {
+            status = try await NetworkManager.shared.driverPrepare(deviceId: verifiedDevice, driverId: trimmed)
+        } catch {
+            let ns = error as NSError
+            let code = (error as? httpStatus)?.code ?? (ns.domain == "HTTP" ? ns.code : nil)
+            if (code == 401 || code == 403), trimmed == self.driverId,
+               verifiedDevice == deviceId, bindingEpoch == localBindingEpoch {
+                await setDriverAuthorized(false)
+            }
+            throw error
+        }
         guard let s = DriverPrepareStatus(rawValue: status) else {
             throw NSError(domain: "Driver", code: -2, userInfo: [NSLocalizedDescriptionKey: "Unknown server status: \(status)"])
         }
-        await MainActor.run {
-            switch s {
-            case .knownDevice:
-                self.driverAuthState = .authorized
-                self.isDriverAuthorizedOnThisDevice = true
-                self.lastDriverAuthError = nil
-            case .needPassword, .newDriver:
-                self.driverAuthState = .passwordRequired
-                self.isDriverAuthorizedOnThisDevice = false
+        guard verifiedDevice == self.deviceId, bindingEpoch == self.localBindingEpoch else {
+            throw NSError(domain: "Driver", code: -13, userInfo: [NSLocalizedDescriptionKey: "Account changed during authorization"])
+        }
+        switch s {
+        case .knownDevice:
+            rememberVerifiedMonitoringBinding(device: verifiedDevice, driver: trimmed, epoch: bindingEpoch)
+            if trimmed == self.driverId {
+                await setDriverAuthorized(true)
+            }
+        case .needPassword, .newDriver:
+            if trimmed == self.driverId {
+                await setDriverAuthorized(false)
+            } else if verifiedCandidateBinding?.driverID == trimmed {
+                verifiedCandidateBinding = nil
             }
         }
         return DriverPrepareResult(status: s)
@@ -466,19 +577,26 @@ final class SensorManager: NSObject, ObservableObject {
         let trimmed = driverId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw NSError(domain: "Driver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Driver ID is empty"]) }
         guard !password.isEmpty else { throw NSError(domain: "Driver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Password is empty"]) }
+        let verifiedDevice = deviceId
+        let bindingEpoch = localBindingEpoch
         do {
-            try await NetworkManager.shared.driverRegister(deviceId: self.deviceId, driverId: trimmed, password: password)
+            try await NetworkManager.shared.driverRegister(deviceId: verifiedDevice, driverId: trimmed, password: password)
+            guard verifiedDevice == deviceId, bindingEpoch == localBindingEpoch else {
+                throw NSError(domain: "Driver", code: -13, userInfo: [NSLocalizedDescriptionKey: "Account changed during authorization"])
+            }
+            rememberVerifiedMonitoringBinding(device: verifiedDevice, driver: trimmed, epoch: bindingEpoch)
             UsageAnalytics.shared.record("account_auth_result", kind: "register", result: "ok")
         } catch {
             UsageAnalytics.shared.record("account_auth_result", kind: "register", result: "error")
             throw error
         }
-        DispatchQueue.main.async {
-            self.updateDriverId(trimmed)
-            self.isDriverAuthorizedOnThisDevice = true
-            self.driverAuthState = .authorized
-            self.lastDriverAuthError = nil
+        guard verifiedDevice == deviceId, bindingEpoch == localBindingEpoch else {
+            throw NSError(domain: "Driver", code: -13)
         }
+        updateDriverId(trimmed)
+        isDriverAuthorizedOnThisDevice = true
+        driverAuthState = .authorized
+        lastDriverAuthError = nil
     }
 
     /// Login existing driver_id with password + bind to this device.
@@ -486,19 +604,26 @@ final class SensorManager: NSObject, ObservableObject {
         let trimmed = driverId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw NSError(domain: "Driver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Driver ID is empty"]) }
         guard !password.isEmpty else { throw NSError(domain: "Driver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Password is empty"]) }
+        let verifiedDevice = deviceId
+        let bindingEpoch = localBindingEpoch
         do {
-            try await NetworkManager.shared.driverLogin(deviceId: self.deviceId, driverId: trimmed, password: password)
+            try await NetworkManager.shared.driverLogin(deviceId: verifiedDevice, driverId: trimmed, password: password)
+            guard verifiedDevice == deviceId, bindingEpoch == localBindingEpoch else {
+                throw NSError(domain: "Driver", code: -13, userInfo: [NSLocalizedDescriptionKey: "Account changed during authorization"])
+            }
+            rememberVerifiedMonitoringBinding(device: verifiedDevice, driver: trimmed, epoch: bindingEpoch)
             UsageAnalytics.shared.record("account_auth_result", kind: "login", result: "ok")
         } catch {
             UsageAnalytics.shared.record("account_auth_result", kind: "login", result: "error")
             throw error
         }
-        DispatchQueue.main.async {
-            self.updateDriverId(trimmed)
-            self.isDriverAuthorizedOnThisDevice = true
-            self.driverAuthState = .authorized
-            self.lastDriverAuthError = nil
+        guard verifiedDevice == deviceId, bindingEpoch == localBindingEpoch else {
+            throw NSError(domain: "Driver", code: -13)
         }
+        updateDriverId(trimmed)
+        isDriverAuthorizedOnThisDevice = true
+        driverAuthState = .authorized
+        lastDriverAuthError = nil
     }
 
 
@@ -630,7 +755,12 @@ final class SensorManager: NSObject, ObservableObject {
     // Day monitoring should keep app alive in background (low-power)
     private var dayMonitoringKeepAliveEnabled: Bool = false
     private var idleStandardLocationRunning = false
-    var onIdleLocationWake: (() -> Void)?
+    private lazy var significantLocationManager = CLLocationManager()
+    private var significantLocationRegistered = false
+    private var didConfigureMonitoring = false
+    private var lastIdleLocationRestartUptime: TimeInterval?
+    private var lastLocationFailureUptime: TimeInterval?
+    var onIdleLocationWake: ((String) -> Void)?
 
 
 
@@ -1370,7 +1500,9 @@ if self.debugPrintsEnabled {
     func setDayMonitoringKeepAliveEnabled(_ enabled: Bool) {
         dayMonitoringKeepAliveEnabled = enabled
 
-        if enabled {
+        // Never open permission UI during a location-triggered cold launch.
+        if enabled && UIApplication.shared.applicationState == .active &&
+            locationManager.authorizationStatus == .authorizedWhenInUse {
             requestAlwaysAuthorization()
         }
 
@@ -1386,31 +1518,33 @@ if self.debugPrintsEnabled {
 
     func updateDriverId(_ id: String) {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        DispatchQueue.main.async {
+        let apply = {
             if self.driverId != trimmed {
-                // Any change invalidates previous authorization until server confirms.
+                let candidate = self.verifiedCandidateBinding
+                self.invalidateLocalMonitoringBinding()
                 self.isDriverAuthorizedOnThisDevice = false
+                self.driverAuthState = .unknown
+                self.driverId = trimmed
+                if let candidate, candidate.permits(device: self.deviceId, driver: trimmed, now: Date()) {
+                    self.persistVerifiedMonitoringBinding(candidate)
+                    self.isDriverAuthorizedOnThisDevice = true
+                    self.driverAuthState = .authorized
+                    self.lastDriverAuthError = nil
+                }
             }
-            self.driverId = trimmed
-        }
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(
-                name: .driverIdDidChange,
-                object: nil,
-                userInfo: ["driver_id": trimmed]
-            )
-        }
-
-
-        if trimmed.isEmpty {
-            UserDefaults.standard.removeObject(forKey: "driverId")
-            DispatchQueue.main.async {
+            if trimmed.isEmpty {
+                UserDefaults.standard.removeObject(forKey: "driverId")
                 self.isDriverAuthorizedOnThisDevice = false
+            } else {
+                UserDefaults.standard.set(trimmed, forKey: "driverId")
             }
-        } else {
-            UserDefaults.standard.set(trimmed, forKey: "driverId")
+            NotificationCenter.default.post(name: .driverIdDidChange, object: nil,
+                userInfo: ["driver_id": trimmed])
         }
+        if Thread.isMainThread { apply() }
+        else { DispatchQueue.main.async(execute: apply) }
     }
+
 
     func clearNetworkErrors() {
         DispatchQueue.main.async {
@@ -1420,6 +1554,8 @@ if self.debugPrintsEnabled {
 
     /// Lightweight warm-up: permissions only. Actual collection starts in startCollecting().
     func configure() {
+        guard !didConfigureMonitoring else { return }
+        didConfigureMonitoring = true
         NotificationCenter.default.addObserver(forName: .telemetryQueuePressure, object: nil, queue: .main) { [weak self] note in
             guard let self else { return }
             let blocked = note.userInfo?["persistence_failed"] as? Bool ?? false
@@ -1692,7 +1828,8 @@ if self.debugPrintsEnabled {
         applyBackgroundGpsPolicy()
 
         idleStandardLocationRunning = false
-        locationManager.stopMonitoringSignificantLocationChanges()
+        // Keep the independent relaunch registration during active trips.
+        refreshSignificantLocationRegistration()
         locationManager.startUpdatingLocation()
 
 
@@ -2037,7 +2174,25 @@ if self.debugPrintsEnabled {
         startIdleBackgroundLocationIfNeeded()
     }
 
+    private func refreshSignificantLocationRegistration() {
+        let eligible = dayMonitoringKeepAliveEnabled &&
+            locationManager.authorizationStatus == .authorizedAlways &&
+            CLLocationManager.significantLocationChangeMonitoringAvailable()
+        if eligible {
+            guard !significantLocationRegistered else { return }
+            significantLocationRegistered = true
+            significantLocationManager.delegate = self
+            significantLocationManager.startMonitoringSignificantLocationChanges()
+            FileLogger.shared.log("[MONITOR] significant_location registered")
+        } else if significantLocationRegistered {
+            significantLocationRegistered = false
+            significantLocationManager.stopMonitoringSignificantLocationChanges()
+            FileLogger.shared.log("[MONITOR] significant_location stopped")
+        }
+    }
+
     private func startIdleBackgroundLocationIfNeeded() {
+        refreshSignificantLocationRegistration()
         guard !isCollectingNow else { return }
         guard dayMonitoringKeepAliveEnabled,
               locationManager.authorizationStatus == .authorizedAlways else {
@@ -2049,18 +2204,29 @@ if self.debugPrintsEnabled {
         locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         locationManager.distanceFilter = 50
         locationManager.pausesLocationUpdatesAutomatically = false
-        locationManager.startMonitoringSignificantLocationChanges()
-        locationManager.startUpdatingLocation()
         idleStandardLocationRunning = true
-        FileLogger.shared.log("[AUTO_TRIP] idle location standard+significant started")
+        locationManager.startUpdatingLocation()
+        FileLogger.shared.log("[MONITOR] idle standard_location started background=\(locationManager.allowsBackgroundLocationUpdates) significant=\(significantLocationRegistered)")
     }
 
     private func stopIdleBackgroundLocation() {
-        locationManager.stopMonitoringSignificantLocationChanges()
+        refreshSignificantLocationRegistration()
         if idleStandardLocationRunning && !isCollectingNow {
             locationManager.stopUpdatingLocation()
+            FileLogger.shared.log("[MONITOR] idle standard_location stopped")
         }
         idleStandardLocationRunning = false
+    }
+
+    private func recoverIdleLocationAfterInterruption() {
+        guard dayMonitoringKeepAliveEnabled, !isCollectingNow,
+              locationManager.authorizationStatus == .authorizedAlways else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastIdleLocationRestartUptime, now - last < 30 { return }
+        lastIdleLocationRestartUptime = now
+        locationManager.stopUpdatingLocation()
+        idleStandardLocationRunning = false
+        refreshIdleMonitoringLocation()
     }
 
     // MARK: - Motion
@@ -4798,10 +4964,20 @@ extension SensorManager: CLLocationManagerDelegate {
     
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
+        if manager === significantLocationManager {
+            // A coarse system wake is NOT a navigation sample.
+            if dayMonitoringKeepAliveEnabled {
+                if !idleStandardLocationRunning && !isCollectingNow {
+                    refreshIdleMonitoringLocation()
+                }
+                onIdleLocationWake?("significant_location")
+            }
+            return
+        }
         if dayMonitoringKeepAliveEnabled && (!isCollectingNow || trackingMode == "day_monitoring") {
             let age = Date().timeIntervalSince(loc.timestamp)
             if age >= -5 && age <= 60 && loc.horizontalAccuracy >= 0 {
-                onIdleLocationWake?()
+                onIdleLocationWake?("standard_location")
             }
             if !isCollectingNow { return }
         }
@@ -4872,8 +5048,41 @@ extension SensorManager: CLLocationManagerDelegate {
     
     
 
+    func locationManagerDidPauseLocationUpdates(_ manager: CLLocationManager) {
+        guard manager === locationManager else { return }
+        FileLogger.shared.log("[MONITOR] standard_location paused by system")
+        if !isCollectingNow && dayMonitoringKeepAliveEnabled {
+            idleStandardLocationRunning = false
+            recoverIdleLocationAfterInterruption()
+        }
+    }
+
+    func locationManagerDidResumeLocationUpdates(_ manager: CLLocationManager) {
+        guard manager === locationManager else { return }
+        FileLogger.shared.log("[MONITOR] standard_location resumed by system")
+        if dayMonitoringKeepAliveEnabled && !isCollectingNow {
+            idleStandardLocationRunning = true
+            onIdleLocationWake?("location_resumed")
+        }
+    }
+
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         let ns = error as NSError
+        if dayMonitoringKeepAliveEnabled {
+            let now = ProcessInfo.processInfo.systemUptime
+            if lastLocationFailureUptime.map({ now - $0 >= 60 }) ?? true {
+                lastLocationFailureUptime = now
+                FileLogger.shared.log("[MONITOR] location failure code=\(ns.code) significant=\(manager === significantLocationManager)")
+            }
+            if ns.domain == kCLErrorDomain && ns.code == CLError.denied.rawValue {
+                if manager === locationManager { idleStandardLocationRunning = false }
+                if manager === significantLocationManager { significantLocationRegistered = false }
+                applyBackgroundGpsPolicy()
+            } else if ns.domain == kCLErrorDomain && ns.code != CLError.locationUnknown.rawValue &&
+                      manager === locationManager {
+                recoverIdleLocationAfterInterruption()
+            }
+        }
         // kCLErrorLocationUnknown = 0 — временно нет фикса, НЕ фатально
         if ns.domain == kCLErrorDomain && ns.code == CLError.locationUnknown.rawValue {
             return
@@ -4898,9 +5107,12 @@ extension SensorManager {
     @MainActor
     func clearLocalAppData() {
         UsageAnalytics.shared.setEnabled(false)
+        invalidateLocalMonitoringBinding()
+        UserDefaults.standard.set("single_trip", forKey: "trackingMode")
         if isCollectingNow {
             stopAll()
         }
+        DayMonitoringManager.shared.reconcileRequestedMonitoring(false)
 
         // Full auth reset: bearer + App Attest key id
         AuthManager.shared.clearAllAuthState()

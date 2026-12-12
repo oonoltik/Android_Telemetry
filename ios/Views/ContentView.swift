@@ -242,7 +242,7 @@ struct ContentView: View {
         guard dayMonitoring.motionAvailable else { return .activityUnavailable }
         guard dayMonitoring.motionAuthorized else { return .monitoringMotionPermission }
         guard sensorManager.isLocationAlwaysAuthorized else { return .monitoringLocationPermission }
-        guard sensorManager.isDriverAuthorizedOnThisDevice else { return .monitoringAuthWaiting }
+        guard sensorManager.canRecordAutomaticTripLocally else { return .monitoringAuthWaiting }
         guard dayMonitoring.isEnabled else { return .monitoringStarting }
         return .monitoringWaitingForTrip
     }

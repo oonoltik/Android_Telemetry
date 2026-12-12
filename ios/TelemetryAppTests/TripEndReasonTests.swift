@@ -60,4 +60,50 @@ final class TripEndReasonTests: XCTestCase {
         XCTAssertEqual(TripEndReason.canonical("background_stop"), "unknown")
         XCTAssertEqual(TripEndReason.canonical(nil), "unknown")
     }
+
+    func testBackgroundBootstrapUsesOnlyPersistedOptInAndCompletedOnboarding() {
+        XCTAssertTrue(DayMonitoringManager.persistedMonitoringRequested(onboardingComplete: true, trackingMode: "day_monitoring"))
+        XCTAssertFalse(DayMonitoringManager.persistedMonitoringRequested(onboardingComplete: false, trackingMode: "day_monitoring"))
+        XCTAssertFalse(DayMonitoringManager.persistedMonitoringRequested(onboardingComplete: true, trackingMode: "single_trip"))
+        XCTAssertFalse(DayMonitoringManager.persistedMonitoringRequested(onboardingComplete: true, trackingMode: nil))
+    }
+
+    func testLocalMonitoringBindingRequiresExactIdentityAndFreshConfirmation() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let binding = SensorManager.LocalMonitoringBinding(deviceID: "device", driverID: "driver", verifiedAt: now)
+        XCTAssertTrue(binding.permits(device: "device", driver: "driver", now: now))
+        XCTAssertTrue(binding.permits(device: "device", driver: "driver", now: now.addingTimeInterval(7 * 86400)))
+        XCTAssertFalse(binding.permits(device: "device", driver: "driver", now: now.addingTimeInterval(7 * 86400 + 1)))
+        XCTAssertFalse(binding.permits(device: "device", driver: "driver", now: now.addingTimeInterval(-1)))
+        XCTAssertFalse(binding.permits(device: "other", driver: "driver", now: now))
+        XCTAssertFalse(binding.permits(device: "device", driver: "other", now: now))
+        XCTAssertFalse(binding.permits(device: "", driver: "driver", now: now))
+    }
+
+    func testLocalMonitoringBindingRoundTripDoesNotExtendVerificationTime() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let binding = SensorManager.LocalMonitoringBinding(deviceID: "device", driverID: "driver", verifiedAt: now)
+        let restored = try JSONDecoder().decode(SensorManager.LocalMonitoringBinding.self, from: JSONEncoder().encode(binding))
+        XCTAssertEqual(binding, restored)
+        XCTAssertFalse(restored.permits(device: "device", driver: "driver", now: now.addingTimeInterval(8 * 86400)))
+    }
+
+    func testRestoredMonitoringIntentOnlyCreditsExistingThreshold() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(DayMonitoringManager.carriedIntentCredit(since: nil, now: now), 0)
+        XCTAssertEqual(DayMonitoringManager.carriedIntentCredit(since: now.addingTimeInterval(-3600), now: now), 10)
+        XCTAssertEqual(DayMonitoringManager.carriedIntentCredit(since: now.addingTimeInterval(-3), now: now), 3)
+        XCTAssertEqual(DayMonitoringManager.carriedIntentCredit(since: now.addingTimeInterval(1), now: now), 0)
+    }
+
+    func testManualStopFenceSurvivesProcessRestart() throws {
+        let stop = Date(timeIntervalSince1970: 1_800_000_000)
+        let original = DayMonitoringManager.ManualStopFence(stoppedAt: stop, requiresNonAutomotive: true)
+        let restored = try JSONDecoder().decode(DayMonitoringManager.ManualStopFence.self, from: JSONEncoder().encode(original))
+        XCTAssertFalse(restored.permits(activityStartedAt: stop.addingTimeInterval(-1), automotive: false))
+        XCTAssertFalse(restored.permits(activityStartedAt: stop.addingTimeInterval(20), automotive: true))
+        XCTAssertTrue(restored.permits(activityStartedAt: stop.addingTimeInterval(20), automotive: false))
+        let stationary = DayMonitoringManager.ManualStopFence(stoppedAt: stop, requiresNonAutomotive: false)
+        XCTAssertTrue(stationary.permits(activityStartedAt: stop.addingTimeInterval(20), automotive: true))
+    }
 }

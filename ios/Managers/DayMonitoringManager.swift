@@ -25,6 +25,102 @@ enum AutoTripActivityTiming {
 
 @MainActor
 final class DayMonitoringManager: ObservableObject {
+    static let shared = DayMonitoringManager(sensorManager: SensorManager.shared)
+
+    static func persistedMonitoringRequested(onboardingComplete: Bool, trackingMode: String?) -> Bool {
+        onboardingComplete && trackingMode == "day_monitoring"
+    }
+
+    private var lifecycleInstalled = false
+    private var lifecycleObservers = Set<AnyCancellable>()
+    private let processTag = String(UUID().uuidString.prefix(8))
+    private var lastLifecycleReason: String?
+    private var lastWakeLogUptime: TimeInterval?
+    private var wakeCounts: [String: Int] = [:]
+    private var lastDiagnosticPhase: UIApplication.State?
+    private var seenWakeSources = Set<String>()
+    private let intentSinceKey = "auto_monitoring_intent_since_v1"
+    private let manualStopFenceKey = "auto_monitoring_manual_stop_fence_v1"
+    private var lastReadiness: String?
+    private var motionSubscribed = false
+
+    // Runs at process launch, including a Core Location relaunch without a scene.
+    func bootstrapFromPersistedIntent(reason: String) {
+        installLifecycleObservers()
+        sensorManager.restoreProtectedIdentityIfNeeded()
+        sensorManager.restoreLocalMonitoringBindingIfNeeded()
+        let defaults = UserDefaults.standard
+        let requested = Self.persistedMonitoringRequested(
+            onboardingComplete: defaults.bool(forKey: "didShowPermissionOnboarding"),
+            trackingMode: defaults.string(forKey: "trackingMode"))
+        if lastLifecycleReason != reason {
+            lastLifecycleReason = reason
+            logSnapshot("lifecycle_\(reason)", requested: requested)
+        }
+        reconcileRequestedMonitoring(requested)
+        if requested && reason == "active" {
+            retryAuthorizationIfNeeded(allowForegroundRecovery: true)
+        }
+    }
+
+    private func installLifecycleObservers() {
+        guard !lifecycleInstalled else { return }
+        lifecycleInstalled = true
+        let notifications: [(Notification.Name, String)] = [
+            (UIApplication.protectedDataDidBecomeAvailableNotification, "protected_data"),
+            (UIApplication.didBecomeActiveNotification, "active"),
+            (UIApplication.didEnterBackgroundNotification, "background"),
+            (UIApplication.backgroundRefreshStatusDidChangeNotification, "refresh_policy"),
+            (.telemetryNetworkRestored, "network_restored")
+        ]
+        for (name, reason) in notifications {
+            NotificationCenter.default.publisher(for: name).sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.bootstrapFromPersistedIntent(reason: reason)
+                }
+            }.store(in: &lifecycleObservers)
+        }
+    }
+
+    private func logSnapshot(_ reason: String, requested: Bool? = nil) {
+        let app = UIApplication.shared
+        let battery = UIDevice.current.batteryLevel
+        FileLogger.shared.log("[MONITOR] process=\(processTag) event=\(reason) phase=\(app.applicationState.rawValue) requested=\(requested ?? isEnabled) enabled=\(isEnabled) refresh=\(app.backgroundRefreshStatus.rawValue) locationAlways=\(sensorManager.isLocationAlwaysAuthorized) motion=\(motionAuthorized) localReady=\(sensorManager.canRecordAutomaticTripLocally) battery=\(battery) batteryState=\(UIDevice.current.batteryState.rawValue) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+    }
+
+    // Count only real callbacks. No polling, network traffic or artificial wakes.
+    private func noteActualWake(_ source: String) {
+        wakeCounts[source, default: 0] += 1
+        let now = ProcessInfo.processInfo.systemUptime
+        let phase = UIApplication.shared.applicationState
+        if lastDiagnosticPhase != phase {
+            seenWakeSources.removeAll()
+            lastDiagnosticPhase = phase
+        }
+        let firstSource = seenWakeSources.insert(source).inserted
+        if firstSource || (lastWakeLogUptime.map { now - $0 >= 900 } ?? true) {
+            let counts = wakeCounts.keys.sorted().map { "\($0)=\(wakeCounts[$0] ?? 0)" }.joined(separator: ",")
+            logSnapshot("callback_\(source) counts=\(counts)")
+            wakeCounts.removeAll(keepingCapacity: true)
+            lastWakeLogUptime = now
+            lastDiagnosticPhase = phase
+        }
+    }
+
+    struct ManualStopFence: Codable, Equatable {
+        let stoppedAt: Date
+        let requiresNonAutomotive: Bool
+
+        func permits(activityStartedAt: Date, automotive: Bool) -> Bool {
+            activityStartedAt >= stoppedAt && (!requiresNonAutomotive || !automotive)
+        }
+    }
+
+    static func carriedIntentCredit(since: Date?, now: Date, threshold: TimeInterval = 10) -> TimeInterval {
+        guard let since else { return 0 }
+        let age = now.timeIntervalSince(since)
+        return age.isFinite && age >= 0 ? min(age, threshold) : 0
+    }
 
     enum State: String {
         case disabled
@@ -48,10 +144,20 @@ final class DayMonitoringManager: ObservableObject {
     /// Persisted user intent is independent from readiness. A foreground or
     /// location wake reconciles permissions and recovers a transient auth error.
     func reconcileRequestedMonitoring(_ requested: Bool) {
+        let defaults = UserDefaults.standard
+        if requested {
+            if defaults.object(forKey: intentSinceKey) as? Date == nil {
+                defaults.set(Date(), forKey: intentSinceKey)
+            }
+        } else {
+            defaults.removeObject(forKey: intentSinceKey)
+            defaults.removeObject(forKey: manualStopFenceKey)
+        }
         setEnabled(requested)
         guard requested else { return }
         refreshReadiness()
         sensorManager.refreshIdleMonitoringLocation()
+        ensureMotionSubscription(allowPermissionPrompt: UIApplication.shared.applicationState == .active)
         wakeForMovement()
     }
 
@@ -63,29 +169,43 @@ final class DayMonitoringManager: ObservableObject {
         if CMMotionActivityManager.authorizationStatus() != .notDetermined {
             UsageAnalytics.shared.observePermission("ACTIVITY_RECOGNITION", granted: authorized)
         }
+        let readiness = "\(isEnabled)/\(available)/\(authorized)/\(sensorManager.isLocationAlwaysAuthorized)/\(sensorManager.canRecordAutomaticTripLocally)"
+        if readiness != lastReadiness {
+            lastReadiness = readiness
+            logSnapshot("readiness")
+        }
     }
 
-    private func retryAuthorizationIfNeeded() {
-        guard !sensorManager.isDriverAuthorizedOnThisDevice,
+    private func retryAuthorizationIfNeeded(allowForegroundRecovery: Bool = false) {
+        let foregroundRecovery = allowForegroundRecovery &&
+            UIApplication.shared.applicationState == .active &&
+            sensorManager.isSelectedAutomaticDriver &&
+            sensorManager.driverAuthState == .passwordRequired
+        guard (!sensorManager.isDriverAuthorizedOnThisDevice || !sensorManager.canRecordAutomaticTripLocally),
               !sensorManager.deviceIdForDisplay.isEmpty,
               sensorManager.driverAuthState == .temporarilyUnavailable ||
-                  sensorManager.driverAuthState == .unknown,
+                  sensorManager.driverAuthState == .unknown ||
+                  sensorManager.driverAuthState == .authorized || foregroundRecovery,
               !authRetryRunning else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if let last = lastAuthRetryUptime, now - last < 30 { return }
+        let interval: TimeInterval = sensorManager.canRecordAutomaticTripLocally ? 300 : 30
+        if let last = lastAuthRetryUptime, now - last < interval { return }
         lastAuthRetryUptime = now
         authRetryRunning = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.authRetryRunning = false }
             try? await self.sensorManager.ensureDriverReadyForAppLaunch()
+            self.refreshReadiness()
             self.evaluateActivity()
         }
     }
 
-    func wakeForMovement() {
+    func wakeForMovement(source: String? = nil) {
         guard isEnabled else { return }
+        if let source { noteActualWake(source) }
         refreshReadiness()
+        ensureMotionSubscription()
         retryAuthorizationIfNeeded()
         // Evaluate immediately on a wake rather than relying on a suspended Timer.
         evaluateActivity()
@@ -106,6 +226,14 @@ final class DayMonitoringManager: ObservableObject {
                 // Do not infer motion from an old historical episode.
                 let age = Date().timeIntervalSince(latest.startDate)
                 guard age >= 0, age <= 60 else { return }
+                self.noteActualWake("motion_history")
+                // A manual stop fence survives process death. If history shows
+                // a newer non-automotive episode before the current one, clear it.
+                if let stop = self.manualStopAt, self.awaitingNonAutomotiveAfterManualStop,
+                   let afterStop = activities?.filter({ $0.startDate >= stop && $0.startDate < latest.startDate &&
+                       !$0.automotive && $0.confidence != .low }).max(by: { $0.startDate < $1.startDate }) {
+                    self.handle(activity: afterStop)
+                }
                 self.handle(activity: latest)
             }
         }
@@ -131,8 +259,8 @@ final class DayMonitoringManager: ObservableObject {
         self.sensorManager = sensorManager
         activityQueue.name = "DayMonitoring.ActivityQueue"
         activityQueue.maxConcurrentOperationCount = 1
-        sensorManager.onIdleLocationWake = { [weak self] in
-            Task { @MainActor in self?.wakeForMovement() }
+        sensorManager.onIdleLocationWake = { [weak self] source in
+            Task { @MainActor in self?.wakeForMovement(source: source) }
         }
     }
 
@@ -144,7 +272,12 @@ final class DayMonitoringManager: ObservableObject {
     func prepareForManualStop() {
         guard isEnabled else { return }
         awaitingNonAutomotiveAfterManualStop = lastAutomotive != false
-        manualStopAt = Date()
+        let stoppedAt = Date()
+        manualStopAt = stoppedAt
+        let fence = ManualStopFence(stoppedAt: stoppedAt, requiresNonAutomotive: awaitingNonAutomotiveAfterManualStop)
+        if let data = try? JSONEncoder().encode(fence) {
+            UserDefaults.standard.set(data, forKey: manualStopFenceKey)
+        }
         autoTripSessionId = nil
         state = .idle
         resetActivityCandidate()
@@ -182,11 +315,18 @@ final class DayMonitoringManager: ObservableObject {
         isEnabled = true
         awaitingNonAutomotiveAfterManualStop = false
         manualStopAt = nil
-        enabledUptime = ProcessInfo.processInfo.systemUptime
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: manualStopFenceKey),
+           let fence = try? JSONDecoder().decode(ManualStopFence.self, from: data) {
+            manualStopAt = fence.stoppedAt
+            awaitingNonAutomotiveAfterManualStop = fence.requiresNonAutomotive
+        }
+        let credit = Self.carriedIntentCredit(since: defaults.object(forKey: intentSinceKey) as? Date, now: Date())
+        enabledUptime = max(0, ProcessInfo.processInfo.systemUptime - credit)
         state = .idle
         lastTripFinishStatus = ""
         resetActivityCandidate()
-        startMotionActivity()
+        ensureMotionSubscription()
         sensorManager.setDayMonitoringKeepAliveEnabled(true)
         wakeForMovement()
     }
@@ -213,13 +353,26 @@ final class DayMonitoringManager: ObservableObject {
         nonAutomotiveUptime = nil
     }
 
+    private func ensureMotionSubscription(allowPermissionPrompt: Bool = false) {
+        guard isEnabled else { return }
+        let status = CMMotionActivityManager.authorizationStatus()
+        if (status == .authorized || (status == .notDetermined && allowPermissionPrompt)) && !motionSubscribed {
+            startMotionActivity()
+        } else if status != .authorized && status != .notDetermined && motionSubscribed {
+            stopMotionActivity()
+            resetActivityCandidate()
+        }
+    }
+
     private func startMotionActivity() {
+        motionSubscribed = true
         let generation = UUID()
         activityGeneration = generation
         motionActivity.startActivityUpdates(to: activityQueue) { [weak self] activity in
             guard let self, let activity else { return }
             Task { @MainActor in
                 guard self.isEnabled, self.activityGeneration == generation else { return }
+                self.noteActualWake("core_motion")
                 self.handle(activity: activity)
             }
         }
@@ -235,6 +388,7 @@ final class DayMonitoringManager: ObservableObject {
     }
 
     private func stopMotionActivity() {
+        motionSubscribed = false
         activityGeneration = UUID()
         historyQueryRunning = false
         lastHistoryQueryUptime = nil
@@ -246,14 +400,15 @@ final class DayMonitoringManager: ObservableObject {
     private func handle(activity: CMMotionActivity) {
         refreshReadiness()
         if let last = lastActivityStartDate, activity.startDate < last { return }
-        if let stop = manualStopAt, activity.startDate < stop { return }
+        if let stop = manualStopAt {
+            let fence = ManualStopFence(stoppedAt: stop, requiresNonAutomotive: awaitingNonAutomotiveAfterManualStop)
+            guard fence.permits(activityStartedAt: activity.startDate, automotive: activity.automotive) else { return }
+            awaitingNonAutomotiveAfterManualStop = false
+            manualStopAt = nil
+            UserDefaults.standard.removeObject(forKey: manualStopFenceKey)
+        }
         lastActivityStartDate = activity.startDate
         lastActivityText = formatActivity(activity)
-        if awaitingNonAutomotiveAfterManualStop {
-            guard !activity.automotive else { return }
-            awaitingNonAutomotiveAfterManualStop = false
-        }
-        manualStopAt = nil
         let automotive = activity.automotive && (state == .inTrip || activity.confidence != .low)
         let now = ProcessInfo.processInfo.systemUptime
         lastActivityObservedUptime = now
@@ -286,13 +441,13 @@ final class DayMonitoringManager: ObservableObject {
             return
         }
 
-        guard CMMotionActivityManager.authorizationStatus() == .authorized,
-              sensorManager.isLocationAlwaysAuthorized,
-              sensorManager.isDriverAuthorizedOnThisDevice,
-              !sensorManager.isTripTransitioning else { return }
+        guard !sensorManager.isTripTransitioning else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
         if lastAutomotive == true, state == .idle,
+           CMMotionActivityManager.authorizationStatus() == .authorized,
+           sensorManager.isLocationAlwaysAuthorized,
+           sensorManager.canRecordAutomaticTripLocally,
            let since = automotiveUptime, let observed = lastActivityObservedUptime,
            AutoTripActivityTiming.canConfirmStart(now: now, since: since, observedAt: observed,
                                                   threshold: startConfirmSec) {
@@ -304,7 +459,8 @@ final class DayMonitoringManager: ObservableObject {
     }
 
     private func startTripAuto() {
-        guard isEnabled, !finishing, !sensorManager.isTripTransitioning else { return }
+        guard isEnabled, !finishing, !sensorManager.isTripTransitioning,
+              sensorManager.canRecordAutomaticTripLocally else { return }
         guard !sensorManager.isCollectingNow else { return }
         sensorManager.setTripContext(trackingMode: "day_monitoring", transportMode: "car")
         sensorManager.startCollecting()

@@ -28,7 +28,7 @@ final class KeychainStore {
 
     // These are used by authorized background trip recording and delivery.
     private let backgroundKeys: Set<String> = [
-        "telemetry_device_id_v1", "auth_bearer_token", "appattest_key_id"
+        "telemetry_device_id_v1", "auth_bearer_token", "appattest_key_id", "local_monitor_driver_binding_v1"
     ]
 
     private func accessibility(for key: String) -> CFString {

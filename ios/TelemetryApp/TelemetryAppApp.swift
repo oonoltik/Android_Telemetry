@@ -22,8 +22,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         
 //        cleanupSplashBoardSnapshots()
         
-        logEvent("=== APP LAUNCH ===")
-        logEvent("LOG FILE = \(FileLogger.shared.currentLogURL().path)")
+        SensorManager.shared.configure()
+        let fromLocation = launchOptions?[.location] != nil
+        DayMonitoringManager.shared.bootstrapFromPersistedIntent(
+            reason: fromLocation ? "location_launch" : "process_launch")
         return true
     }
     
@@ -53,11 +55,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct TelemetryAppApp: App {
     
-//    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var sensorManager = SensorManager.shared
-    @StateObject private var dayMonitoring = DayMonitoringManager(sensorManager: SensorManager.shared)
+    @StateObject private var dayMonitoring = DayMonitoringManager.shared
     @StateObject private var languageManager = LanguageManager()
     @StateObject private var dashcamManager: DashcamManager
     private let archiveStore: VideoArchiveStore
@@ -78,7 +80,11 @@ struct TelemetryAppApp: App {
                 .environmentObject(dayMonitoring)
                 .environmentObject(languageManager)
                 .environmentObject(dashcamManager)
-                .onAppear { UsageAnalytics.shared.phaseChanged("app_foreground") }
+                .onAppear {
+                    if UIApplication.shared.applicationState == .active {
+                        UsageAnalytics.shared.phaseChanged("app_foreground")
+                    }
+                }
                 .onChange(of: scenePhase) { phase in
                     switch phase {
                     case .background:
@@ -88,11 +94,7 @@ struct TelemetryAppApp: App {
                     case .active:
                         UsageAnalytics.shared.phaseChanged("app_foreground")
                         UsageAnalytics.shared.observePermissions(location: sensorManager.locationAuthorizationStatus, precise: sensorManager.hasPreciseLocationPermission)
-                        sensorManager.restoreProtectedIdentityIfNeeded()
-                        if UserDefaults.standard.bool(forKey: "didShowPermissionOnboarding") {
-                            dayMonitoring.reconcileRequestedMonitoring(
-                                UserDefaults.standard.string(forKey: "trackingMode") == "day_monitoring")
-                        }
+                        dayMonitoring.bootstrapFromPersistedIntent(reason: "active")
                         NetworkManager.shared.recoverPendingTripsOnForeground()
                         dashcamManager.applicationDidBecomeActive()
 
