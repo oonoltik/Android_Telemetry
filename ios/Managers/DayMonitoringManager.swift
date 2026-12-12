@@ -7,6 +7,7 @@
 
 import Foundation
 import CoreMotion
+import CoreLocation
 import SwiftUI
 import Combine
 import UIKit
@@ -42,6 +43,7 @@ final class DayMonitoringManager: ObservableObject {
     private let intentSinceKey = "auto_monitoring_intent_since_v1"
     private let manualStopFenceKey = "auto_monitoring_manual_stop_fence_v1"
     private var lastReadiness: String?
+    private var gpsStopEvidence = GPSStopEvidence()
     private var motionSubscribed = false
 
     // Runs at process launch, including a Core Location relaunch without a scene.
@@ -58,6 +60,7 @@ final class DayMonitoringManager: ObservableObject {
             logSnapshot("lifecycle_\(reason)", requested: requested)
         }
         reconcileRequestedMonitoring(requested)
+        sensorManager.reconcileLocationExecution(rejoinLocationLaunch: reason == "location_launch")
         if requested && reason == "active" {
             retryAuthorizationIfNeeded(allowForegroundRecovery: true)
         }
@@ -107,6 +110,44 @@ final class DayMonitoringManager: ObservableObject {
         }
     }
 
+    // Only successive actual, accurate speed fixes contribute. A callback
+    // gap, stale fix or unknown speed is never evidence of a stationary car.
+    struct GPSStopEvidence {
+        private var since: TimeInterval?
+        private var last: TimeInterval?
+        private var speed: Double?
+
+        mutating func observe(now: TimeInterval, speed: Double, hAcc: Double,
+                              speedAccuracy: Double, age: TimeInterval) {
+            guard now.isFinite, speed.isFinite, speed >= 0,
+                  hAcc >= 0, hAcc <= 50, speedAccuracy >= 0, speedAccuracy <= 1.5,
+                  age >= -1, age <= 5 else {
+                self = GPSStopEvidence()
+                return
+            }
+            if let last, now < last || now - last > 20 {
+                self = GPSStopEvidence()
+            }
+            self.last = now
+            self.speed = speed
+            if speed <= 1 {
+                if since == nil { since = now }
+            } else {
+                since = nil
+            }
+        }
+
+        func stationaryFor(now: TimeInterval) -> TimeInterval {
+            guard let since, let last, now >= last, now - last <= 10 else { return 0 }
+            return max(0, last - since)
+        }
+
+        func movingRecently(now: TimeInterval) -> Bool {
+            guard let last, let speed, now >= last, now - last <= 10 else { return false }
+            return speed > 2
+        }
+    }
+
     struct ManualStopFence: Codable, Equatable {
         let stoppedAt: Date
         let requiresNonAutomotive: Bool
@@ -114,6 +155,36 @@ final class DayMonitoringManager: ObservableObject {
         func permits(activityStartedAt: Date, automotive: Bool) -> Bool {
             activityStartedAt >= stoppedAt && (!requiresNonAutomotive || !automotive)
         }
+
+        // Historical evidence can rearm a STOP even if the current episode
+        // is older than the short live-start freshness window.
+        func permitsRearm(nonAutomotiveStartedAt: Date, reliable: Bool,
+                          observedUntil: Date? = nil) -> Bool {
+            guard reliable else { return false }
+            if nonAutomotiveStartedAt >= stoppedAt { return true }
+            // A historical episode overlapping STOP is valid only when a
+            // subsequent episode proves that it extended beyond STOP.
+            return observedUntil.map { $0 > stoppedAt && $0 >= nonAutomotiveStartedAt } ?? false
+        }
+    }
+
+    static func historyStart(now: Date, manualStop: Date?) -> Date {
+        guard let manualStop else { return now.addingTimeInterval(-90) }
+        return max(now.addingTimeInterval(-24 * 3600),
+                   min(manualStop, now.addingTimeInterval(-90)))
+    }
+
+    private func isReliableNonAutomotive(_ activity: CMMotionActivity) -> Bool {
+        !activity.automotive && activity.confidence != .low &&
+            (activity.stationary || activity.walking || activity.running || activity.cycling)
+    }
+
+    private func clearManualStopFence(reason: String) {
+        awaitingNonAutomotiveAfterManualStop = false
+        manualStopAt = nil
+        UserDefaults.standard.removeObject(forKey: manualStopFenceKey)
+        resetActivityCandidate()
+        FileLogger.shared.log("[AUTO_TRIP] manual_stop fence cleared reason=\(reason)")
     }
 
     static func carriedIntentCredit(since: Date?, now: Date, threshold: TimeInterval = 10) -> TimeInterval {
@@ -138,6 +209,7 @@ final class DayMonitoringManager: ObservableObject {
     @Published private(set) var motionAuthorized = false
     private var lastHistoryQueryUptime: TimeInterval?
     private var historyQueryRunning = false
+    private var lastFenceHistoryQueryUptime: TimeInterval?
     private var lastAuthRetryUptime: TimeInterval?
     private var authRetryRunning = false
 
@@ -217,24 +289,41 @@ final class DayMonitoringManager: ObservableObject {
         historyQueryRunning = true
         let generation = activityGeneration
         let end = Date()
-        motionActivity.queryActivityStarting(from: end.addingTimeInterval(-90), to: end,
+        let longQuery = manualStopAt != nil &&
+            (lastFenceHistoryQueryUptime.map { now - $0 >= 60 } ?? true)
+        if longQuery { lastFenceHistoryQueryUptime = now }
+        let from = Self.historyStart(now: end, manualStop: longQuery ? manualStopAt : nil)
+        motionActivity.queryActivityStarting(from: from, to: end,
                                              to: activityQueue) { [weak self] activities, _ in
             Task { @MainActor in
                 guard let self, self.activityGeneration == generation else { return }
                 self.historyQueryRunning = false
                 guard self.isEnabled, let latest = activities?.max(by: { $0.startDate < $1.startDate }) else { return }
-                // Do not infer motion from an old historical episode.
-                let age = Date().timeIntervalSince(latest.startDate)
-                guard age >= 0, age <= 60 else { return }
                 self.noteActualWake("motion_history")
-                // A manual stop fence survives process death. If history shows
-                // a newer non-automotive episode before the current one, clear it.
-                if let stop = self.manualStopAt, self.awaitingNonAutomotiveAfterManualStop,
-                   let afterStop = activities?.filter({ $0.startDate >= stop && $0.startDate < latest.startDate &&
-                       !$0.automotive && $0.confidence != .low }).max(by: { $0.startDate < $1.startDate }) {
-                    self.handle(activity: afterStop)
+                // Recover a missed transition independently of freshness of the
+                // latest episode; old history never by itself starts a new trip.
+                if let stop = self.manualStopAt {
+                    let fence = ManualStopFence(stoppedAt: stop, requiresNonAutomotive: self.awaitingNonAutomotiveAfterManualStop)
+                    let ordered = (activities ?? []).sorted { $0.startDate < $1.startDate }
+                    let found = ordered.enumerated().contains { index, activity in
+                        fence.permitsRearm(nonAutomotiveStartedAt: activity.startDate,
+                            reliable: self.isReliableNonAutomotive(activity),
+                            observedUntil: index + 1 < ordered.count ? ordered[index + 1].startDate : nil)
+                    }
+                    if found { self.clearManualStopFence(reason: "motion_history") }
                 }
-                self.handle(activity: latest)
+                let age = Date().timeIntervalSince(latest.startDate)
+                guard age >= 0 else { return }
+                if age <= 60 {
+                    self.handle(activity: latest)
+                } else if self.ownsActiveTrip && self.isReliableNonAutomotive(latest) &&
+                    (self.lastActivityStartDate.map { latest.startDate >= $0 } ?? true) {
+                    // History returned a non-automotive transition within the
+                    // bounded recent query. Do not lose it merely because the
+                    // existing 80-second stop confirmation has elapsed.
+                    self.handle(activity: latest)
+                }
+
             }
         }
     }
@@ -262,6 +351,31 @@ final class DayMonitoringManager: ObservableObject {
         sensorManager.onIdleLocationWake = { [weak self] source in
             Task { @MainActor in self?.wakeForMovement(source: source) }
         }
+        sensorManager.onMonitoringLocationObservation = { [weak self] location in
+            Task { @MainActor in self?.observeMonitoringLocation(location) }
+        }
+    }
+
+    private func observeMonitoringLocation(_ location: CLLocation) {
+        guard isEnabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        gpsStopEvidence.observe(now: now, speed: location.speed,
+            hAcc: location.horizontalAccuracy, speedAccuracy: location.speedAccuracy,
+            age: Date().timeIntervalSince(location.timestamp))
+        // Re-arm after an actually observed stop, but still require a newer
+        // automotive episode. A GPS fix alone never starts a trip.
+        if awaitingNonAutomotiveAfterManualStop, !sensorManager.isCollectingNow,
+           gpsStopEvidence.stationaryFor(now: now) >= stopConfirmSec,
+           let stop = manualStopAt {
+            awaitingNonAutomotiveAfterManualStop = false
+            let fence = ManualStopFence(stoppedAt: stop, requiresNonAutomotive: false)
+            if let data = try? JSONEncoder().encode(fence) {
+                UserDefaults.standard.set(data, forKey: manualStopFenceKey)
+            }
+            resetActivityCandidate()
+            FileLogger.shared.log("[AUTO_TRIP] manual_stop rearmed by reliable stationary GPS")
+        }
+        evaluateActivity()
     }
 
     // MARK: - Public API
@@ -273,7 +387,10 @@ final class DayMonitoringManager: ObservableObject {
         guard isEnabled else { return }
         awaitingNonAutomotiveAfterManualStop = lastAutomotive != false
         let stoppedAt = Date()
+        lastFenceHistoryQueryUptime = nil
+        gpsStopEvidence = GPSStopEvidence()
         manualStopAt = stoppedAt
+        FileLogger.shared.log("[AUTO_TRIP] manual_stop fence set needsNonAutomotive=\(awaitingNonAutomotiveAfterManualStop)")
         let fence = ManualStopFence(stoppedAt: stoppedAt, requiresNonAutomotive: awaitingNonAutomotiveAfterManualStop)
         if let data = try? JSONEncoder().encode(fence) {
             UserDefaults.standard.set(data, forKey: manualStopFenceKey)
@@ -342,6 +459,7 @@ final class DayMonitoringManager: ObservableObject {
         sensorManager.setDayMonitoringKeepAliveEnabled(false)
         state = .disabled
         lastActivityText = "—"
+        gpsStopEvidence = GPSStopEvidence()
         resetActivityCandidate()
     }
 
@@ -402,15 +520,22 @@ final class DayMonitoringManager: ObservableObject {
         if let last = lastActivityStartDate, activity.startDate < last { return }
         if let stop = manualStopAt {
             let fence = ManualStopFence(stoppedAt: stop, requiresNonAutomotive: awaitingNonAutomotiveAfterManualStop)
-            guard fence.permits(activityStartedAt: activity.startDate, automotive: activity.automotive) else { return }
-            awaitingNonAutomotiveAfterManualStop = false
-            manualStopAt = nil
-            UserDefaults.standard.removeObject(forKey: manualStopFenceKey)
+            guard fence.permits(activityStartedAt: activity.startDate, automotive: activity.automotive),
+                  !awaitingNonAutomotiveAfterManualStop || isReliableNonAutomotive(activity) else { return }
+            clearManualStopFence(reason: "live_motion")
         }
         lastActivityStartDate = activity.startDate
         lastActivityText = formatActivity(activity)
         let automotive = activity.automotive && (state == .inTrip || activity.confidence != .low)
         let now = ProcessInfo.processInfo.systemUptime
+        if ownsActiveTrip && !activity.automotive && !isReliableNonAutomotive(activity) {
+            // Unknown/low-confidence motion is not a confirmed stop.
+            lastAutomotive = nil
+            automotiveUptime = nil
+            nonAutomotiveUptime = nil
+            lastActivityObservedUptime = nil
+            return
+        }
         lastActivityObservedUptime = now
         if lastAutomotive != automotive {
             lastAutomotive = automotive
@@ -419,7 +544,9 @@ final class DayMonitoringManager: ObservableObject {
                 ? AutoTripActivityTiming.startCredit(age: age, enabledFor: now - enabledUptime, threshold: startConfirmSec)
                 : 0
             automotiveUptime = automotive ? now - credit : nil
-            nonAutomotiveUptime = automotive ? nil : now
+            let stopCredit = !automotive && ownsActiveTrip && isReliableNonAutomotive(activity)
+                ? min(max(0, age), stopConfirmSec) : 0
+            nonAutomotiveUptime = automotive ? nil : now - stopCredit
             FileLogger.shared.log("[AUTO_TRIP] automotive=\(automotive) confidence=\(activity.confidence.rawValue) callback_age_sec=\(age) start_credit_sec=\(credit)")
         }
         evaluateActivity()
@@ -452,9 +579,33 @@ final class DayMonitoringManager: ObservableObject {
            AutoTripActivityTiming.canConfirmStart(now: now, since: since, observedAt: observed,
                                                   threshold: startConfirmSec) {
             startTripAuto()
-        } else if lastAutomotive == false, state == .inTrip,
-                  let since = nonAutomotiveUptime, now - since >= stopConfirmSec {
-            stopTripAuto(reason: "auto_stop")
+        } else if state == .inTrip && ownsActiveTrip {
+            if gpsStopEvidence.movingRecently(now: now) {
+                if lastAutomotive == false { nonAutomotiveUptime = now }
+                return
+            }
+            if lastAutomotive == false, let since = nonAutomotiveUptime,
+               now - since >= stopConfirmSec,
+               (lastActivityObservedUptime.map { now - $0 <= 120 } ?? false) ||
+                    gpsStopEvidence.stationaryFor(now: now) >= stopConfirmSec {
+                stopTripAuto(reason: "auto_stop")
+            } else if gpsStopEvidence.stationaryFor(now: now) >= 150,
+                      lastAutomotive != true ||
+                        (lastActivityObservedUptime.map { now - $0 > 120 } ?? true) {
+                // Conservative fallback if the motion classifier remains stale.
+                // Keep the 80s motion-confirmed stop unchanged; use 150s of
+                // observed stationary GPS for this separate fallback.
+                let stoppedAt = Date()
+                manualStopAt = stoppedAt
+                awaitingNonAutomotiveAfterManualStop = false
+                if let data = try? JSONEncoder().encode(
+                    ManualStopFence(stoppedAt: stoppedAt, requiresNonAutomotive: false)) {
+                    UserDefaults.standard.set(data, forKey: manualStopFenceKey)
+                }
+                resetActivityCandidate()
+                FileLogger.shared.log("[AUTO_TRIP] auto_stop reason=stationary_gps_fallback")
+                stopTripAuto(reason: "auto_stop")
+            }
         }
     }
 
@@ -466,6 +617,7 @@ final class DayMonitoringManager: ObservableObject {
         sensorManager.startCollecting()
         guard sensorManager.isCollectingNow else { return }
         autoTripSessionId = sensorManager.currentSessionId
+        gpsStopEvidence = GPSStopEvidence()
         state = .inTrip
         FileLogger.shared.log("[AUTO_TRIP] started confirmation_sec=\(automotiveUptime.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0)")
     }

@@ -757,10 +757,20 @@ final class SensorManager: NSObject, ObservableObject {
     private var idleStandardLocationRunning = false
     private lazy var significantLocationManager = CLLocationManager()
     private var significantLocationRegistered = false
+    private var backgroundLocationSession: AnyObject?
+    private var backgroundLocationDiagnostics: Task<Void, Never>?
+    private var standardLocationRunning = false
+    private var standardLocationStartedInForeground = false
+    private var lastActiveLocationCallbackUptime: TimeInterval?
+    private var lastActiveLocationRecoveryUptime: TimeInterval?
+    private var lastMotionCallbackUptime: TimeInterval?
+    private let motionCallbackLock = NSLock()
+    private var lastMotionRecoveryUptime: TimeInterval?
     private var didConfigureMonitoring = false
     private var lastIdleLocationRestartUptime: TimeInterval?
     private var lastLocationFailureUptime: TimeInterval?
     var onIdleLocationWake: ((String) -> Void)?
+    var onMonitoringLocationObservation: ((CLLocation) -> Void)?
 
 
 
@@ -1513,6 +1523,7 @@ if self.debugPrintsEnabled {
         } else {
             stopIdleBackgroundLocation()
         }
+        reconcileLocationExecution()
     }
 
 
@@ -1587,6 +1598,7 @@ if self.debugPrintsEnabled {
             guard let self else { return }
             self.applyBackgroundGpsPolicy()
             self.startIdleBackgroundLocationIfNeeded()
+            self.reconcileLocationExecution()
             self.refreshTripCountersNow()          // фиксируем elapsed “на момент ухода”
             self.ensureTripElapsedTimerRunning()   // если таймер по какой-то причине nil
             // Best-effort tail flush on leaving the foreground. iOS may still
@@ -1604,6 +1616,7 @@ if self.debugPrintsEnabled {
             guard let self else { return }
             self.applyBackgroundGpsPolicy()
             self.startIdleBackgroundLocationIfNeeded()
+            self.reconcileLocationExecution()
             self.ensureTripElapsedTimerRunning()
             self.refreshTripCountersNow()
         }
@@ -1818,7 +1831,9 @@ if self.debugPrintsEnabled {
         locationManager.delegate = self
         locationManager.activityType = .automotiveNavigation
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        locationManager.distanceFilter = 10
+        // Active trips require timely fixes even at low speed. Idle stays at
+        // the existing coarse 100m/50m configuration.
+        locationManager.distanceFilter = kCLDistanceFilterNone
         locationManager.pausesLocationUpdatesAutomatically = false
         // locationManager.allowsBackgroundLocationUpdates = true  // не напрямую, используем policy
         
@@ -1830,7 +1845,14 @@ if self.debugPrintsEnabled {
         idleStandardLocationRunning = false
         // Keep the independent relaunch registration during active trips.
         refreshSignificantLocationRegistration()
-        locationManager.startUpdatingLocation()
+        lastActiveLocationCallbackUptime = ProcessInfo.processInfo.systemUptime
+        lastActiveLocationRecoveryUptime = nil
+        motionCallbackLock.lock()
+        lastMotionCallbackUptime = nil
+        motionCallbackLock.unlock()
+        lastMotionRecoveryUptime = nil
+        reconcileLocationExecution()
+        startStandardLocationIfNeeded()
 
 
         if CLLocationManager.headingAvailable() {
@@ -2042,6 +2064,7 @@ if self.debugPrintsEnabled {
             self.isCollectingNow = false
             self.applyBackgroundGpsPolicy()
             self.startIdleBackgroundLocationIfNeeded()
+            self.reconcileLocationExecution()
             self.statusText = LocalizationCatalog.text(.statusStopped)
             self.appStateText = LocalizationCatalog.text(.appIdle)
         } else {
@@ -2049,6 +2072,7 @@ if self.debugPrintsEnabled {
                 self.isCollectingNow = false
                 self.applyBackgroundGpsPolicy()
                 self.startIdleBackgroundLocationIfNeeded()
+                self.reconcileLocationExecution()
                 self.statusText = LocalizationCatalog.text(.statusStopped)
                 self.appStateText = LocalizationCatalog.text(.appIdle)
             }
@@ -2162,7 +2186,11 @@ if self.debugPrintsEnabled {
 
     private func stopLocation() {
         idleStandardLocationRunning = false
-        locationManager.stopUpdatingLocation()
+        // Keep the foreground-established standard service across automatic
+        // trip/idle transitions. Only its accuracy and distance filter change.
+        if !dayMonitoringKeepAliveEnabled || locationManager.authorizationStatus != .authorizedAlways {
+            stopStandardLocation()
+        }
         if CLLocationManager.headingAvailable() {
             locationManager.stopUpdatingHeading()
         }
@@ -2172,6 +2200,96 @@ if self.debugPrintsEnabled {
     func refreshIdleMonitoringLocation() {
         applyBackgroundGpsPolicy()
         startIdleBackgroundLocationIfNeeded()
+    }
+
+    // Start the supported Core Location background session while the app is
+    // foregrounded. A location relaunch may rejoin a previously held session.
+    // Never use an unrelated background mode or a repeating keep-alive task.
+    func reconcileLocationExecution(rejoinLocationLaunch: Bool = false) {
+        let eligible = (dayMonitoringKeepAliveEnabled || isCollectingNow) &&
+            locationManager.authorizationStatus == .authorizedAlways
+        if #available(iOS 17.0, *) {
+            if eligible && backgroundLocationSession == nil &&
+                (UIApplication.shared.applicationState == .active ||
+                 rejoinLocationLaunch && UserDefaults.standard.bool(forKey: "location_background_session_requested_v1")) {
+                let session = CLBackgroundActivitySession()
+                backgroundLocationSession = session
+                UserDefaults.standard.set(true, forKey: "location_background_session_requested_v1")
+                FileLogger.shared.log("[MONITOR] background_activity_session created foreground=\(UIApplication.shared.applicationState == .active)")
+                if #available(iOS 18.0, *) {
+                    backgroundLocationDiagnostics = Task { @MainActor [weak self] in
+                        do {
+                            for try await diagnostic in session.diagnostics {
+                                guard !Task.isCancelled, self?.backgroundLocationSession === session else { return }
+                                FileLogger.shared.log("[MONITOR] background_activity diagnostic \(diagnostic)")
+                            }
+                        } catch {
+                            if !Task.isCancelled { FileLogger.shared.log("[MONITOR] background_activity diagnostics ended") }
+                        }
+                    }
+                }
+            } else if !eligible {
+                backgroundLocationDiagnostics?.cancel()
+                backgroundLocationDiagnostics = nil
+                (backgroundLocationSession as? CLBackgroundActivitySession)?.invalidate()
+                backgroundLocationSession = nil
+                UserDefaults.standard.removeObject(forKey: "location_background_session_requested_v1")
+            }
+        }
+        applyBackgroundGpsPolicy()
+        guard eligible, UIApplication.shared.applicationState == .active else { return }
+        // A service first started before the scene became active must be
+        // explicitly established in the foreground for legacy continuous delivery.
+        if !standardLocationStartedInForeground {
+            if standardLocationRunning { locationManager.stopUpdatingLocation() }
+            standardLocationRunning = false
+            idleStandardLocationRunning = false
+            if isCollectingNow {
+                startStandardLocationIfNeeded()
+            } else {
+                startIdleBackgroundLocationIfNeeded()
+            }
+        }
+    }
+
+    private func startStandardLocationIfNeeded() {
+        guard !standardLocationRunning else { return }
+        locationManager.startUpdatingLocation()
+        standardLocationRunning = true
+        standardLocationStartedInForeground = UIApplication.shared.applicationState == .active
+        FileLogger.shared.log("[MONITOR] standard_location started foreground=\(standardLocationStartedInForeground) activeTrip=\(isCollectingNow) background=\(locationManager.allowsBackgroundLocationUpdates)")
+    }
+
+    private func stopStandardLocation() {
+        locationManager.stopUpdatingLocation()
+        standardLocationRunning = false
+        standardLocationStartedInForeground = false
+    }
+
+    private func recoverActiveLocationIfNeeded(reason: String) {
+        guard isCollectingNow, locationManager.authorizationStatus == .authorizedAlways else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastActiveLocationRecoveryUptime, now - last < 30 { return }
+        lastActiveLocationRecoveryUptime = now
+        FileLogger.shared.log("[MONITOR] recover active_location reason=\(reason)")
+        applyBackgroundGpsPolicy()
+        stopStandardLocation()
+        startStandardLocationIfNeeded()
+        recoverMotionIfStale()
+    }
+
+    private func recoverMotionIfStale() {
+        guard isCollectingNow else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        motionCallbackLock.lock()
+        let last = lastMotionCallbackUptime
+        motionCallbackLock.unlock()
+        guard let last, now - last > 5 else { ensureMotionRunning(); return }
+        if let recovery = lastMotionRecoveryUptime, now - recovery < 30 { return }
+        lastMotionRecoveryUptime = now
+        FileLogger.shared.log("[MONITOR] restart stale motion stream")
+        stopMotion()
+        ensureMotionRunning()
     }
 
     private func refreshSignificantLocationRegistration() {
@@ -2205,14 +2323,14 @@ if self.debugPrintsEnabled {
         locationManager.distanceFilter = 50
         locationManager.pausesLocationUpdatesAutomatically = false
         idleStandardLocationRunning = true
-        locationManager.startUpdatingLocation()
+        startStandardLocationIfNeeded()
         FileLogger.shared.log("[MONITOR] idle standard_location started background=\(locationManager.allowsBackgroundLocationUpdates) significant=\(significantLocationRegistered)")
     }
 
     private func stopIdleBackgroundLocation() {
         refreshSignificantLocationRegistration()
-        if idleStandardLocationRunning && !isCollectingNow {
-            locationManager.stopUpdatingLocation()
+        if standardLocationRunning && !isCollectingNow {
+            stopStandardLocation()
             FileLogger.shared.log("[MONITOR] idle standard_location stopped")
         }
         idleStandardLocationRunning = false
@@ -2224,7 +2342,7 @@ if self.debugPrintsEnabled {
         let now = ProcessInfo.processInfo.systemUptime
         if let last = lastIdleLocationRestartUptime, now - last < 30 { return }
         lastIdleLocationRestartUptime = now
-        locationManager.stopUpdatingLocation()
+        stopStandardLocation()
         idleStandardLocationRunning = false
         refreshIdleMonitoringLocation()
     }
@@ -3001,7 +3119,17 @@ if self.debugPrintsEnabled {
         //                print("[HANDLE_DM_ENTER] tick=\(Date())")
         //            }
         let callbackAt = Date()
-        let sensorLag = ProcessInfo.processInfo.systemUptime - motion.timestamp
+        let callbackUptime = ProcessInfo.processInfo.systemUptime
+        if isCollectingNow {
+            motionCallbackLock.lock()
+            let last = lastMotionCallbackUptime
+            lastMotionCallbackUptime = callbackUptime
+            motionCallbackLock.unlock()
+            if let last, callbackUptime - last > 5 {
+                FileLogger.shared.log("[MONITOR] motion callback_gap_sec=\(Int(callbackUptime - last))")
+            }
+        }
+        let sensorLag = callbackUptime - motion.timestamp
         let eventDate = callbackAt.addingTimeInterval(-sensorLag)
 
         if sensorLag > 1.0 {
@@ -4913,6 +5041,7 @@ if self.debugPrintsEnabled {
 
         let apply = {
             self.locationManager.allowsBackgroundLocationUpdates = shouldAllow
+            self.locationManager.showsBackgroundLocationIndicator = shouldAllow
             self.locationManager.pausesLocationUpdatesAutomatically = false
         }
 
@@ -4956,6 +5085,7 @@ extension SensorManager: CLLocationManagerDelegate {
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         refreshLocationAuthText()
         refreshIdleMonitoringLocation()
+        reconcileLocationExecution()
         Task { @MainActor in
             UsageAnalytics.shared.observePermissions(location: self.locationAuthorizationStatus, precise: self.hasPreciseLocationPermission)
         }
@@ -4967,6 +5097,12 @@ extension SensorManager: CLLocationManagerDelegate {
         if manager === significantLocationManager {
             // A coarse system wake is NOT a navigation sample.
             if dayMonitoringKeepAliveEnabled {
+                if isCollectingNow {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if lastActiveLocationCallbackUptime.map({ now - $0 > 45 }) ?? true {
+                        recoverActiveLocationIfNeeded(reason: "significant_wake_without_standard_fix")
+                    }
+                }
                 if !idleStandardLocationRunning && !isCollectingNow {
                     refreshIdleMonitoringLocation()
                 }
@@ -4974,9 +5110,19 @@ extension SensorManager: CLLocationManagerDelegate {
             }
             return
         }
+        guard isCollectingNow || dayMonitoringKeepAliveEnabled else { return }
+        if isCollectingNow {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let last = lastActiveLocationCallbackUptime, now - last > 30 {
+                FileLogger.shared.log("[MONITOR] active_location callback_gap_sec=\(Int(now - last))")
+            }
+            lastActiveLocationCallbackUptime = now
+            recoverMotionIfStale()
+        }
         if dayMonitoringKeepAliveEnabled && (!isCollectingNow || trackingMode == "day_monitoring") {
             let age = Date().timeIntervalSince(loc.timestamp)
             if age >= -5 && age <= 60 && loc.horizontalAccuracy >= 0 {
+                onMonitoringLocationObservation?(loc)
                 onIdleLocationWake?("standard_location")
             }
             if !isCollectingNow { return }
@@ -5051,7 +5197,9 @@ extension SensorManager: CLLocationManagerDelegate {
     func locationManagerDidPauseLocationUpdates(_ manager: CLLocationManager) {
         guard manager === locationManager else { return }
         FileLogger.shared.log("[MONITOR] standard_location paused by system")
-        if !isCollectingNow && dayMonitoringKeepAliveEnabled {
+        if isCollectingNow {
+            recoverActiveLocationIfNeeded(reason: "system_pause")
+        } else if dayMonitoringKeepAliveEnabled {
             idleStandardLocationRunning = false
             recoverIdleLocationAfterInterruption()
         }
@@ -5060,6 +5208,7 @@ extension SensorManager: CLLocationManagerDelegate {
     func locationManagerDidResumeLocationUpdates(_ manager: CLLocationManager) {
         guard manager === locationManager else { return }
         FileLogger.shared.log("[MONITOR] standard_location resumed by system")
+        if isCollectingNow { ensureMotionRunning() }
         if dayMonitoringKeepAliveEnabled && !isCollectingNow {
             idleStandardLocationRunning = true
             onIdleLocationWake?("location_resumed")
@@ -5075,12 +5224,17 @@ extension SensorManager: CLLocationManagerDelegate {
                 FileLogger.shared.log("[MONITOR] location failure code=\(ns.code) significant=\(manager === significantLocationManager)")
             }
             if ns.domain == kCLErrorDomain && ns.code == CLError.denied.rawValue {
-                if manager === locationManager { idleStandardLocationRunning = false }
+                if manager === locationManager {
+                    idleStandardLocationRunning = false
+                    standardLocationRunning = false
+                    standardLocationStartedInForeground = false
+                }
                 if manager === significantLocationManager { significantLocationRegistered = false }
                 applyBackgroundGpsPolicy()
             } else if ns.domain == kCLErrorDomain && ns.code != CLError.locationUnknown.rawValue &&
                       manager === locationManager {
-                recoverIdleLocationAfterInterruption()
+                if isCollectingNow { recoverActiveLocationIfNeeded(reason: "location_error") }
+                else { recoverIdleLocationAfterInterruption() }
             }
         }
         // kCLErrorLocationUnknown = 0 — временно нет фикса, НЕ фатально

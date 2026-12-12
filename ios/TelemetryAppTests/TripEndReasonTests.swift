@@ -106,4 +106,45 @@ final class TripEndReasonTests: XCTestCase {
         let stationary = DayMonitoringManager.ManualStopFence(stoppedAt: stop, requiresNonAutomotive: false)
         XCTAssertTrue(stationary.permits(activityStartedAt: stop.addingTimeInterval(20), automotive: true))
     }
+
+    func testManualStopHistoryRearmsIndependentlyOfLatestEpisodeAge() {
+        let stop = Date(timeIntervalSince1970: 1_800_000_000)
+        let fence = DayMonitoringManager.ManualStopFence(stoppedAt: stop, requiresNonAutomotive: true)
+        XCTAssertFalse(fence.permitsRearm(nonAutomotiveStartedAt: stop.addingTimeInterval(-1), reliable: true))
+        XCTAssertFalse(fence.permitsRearm(nonAutomotiveStartedAt: stop.addingTimeInterval(60), reliable: false))
+        XCTAssertTrue(fence.permitsRearm(nonAutomotiveStartedAt: stop.addingTimeInterval(120), reliable: true))
+        XCTAssertFalse(fence.permits(activityStartedAt: stop.addingTimeInterval(600), automotive: true))
+        let now = stop.addingTimeInterval(1800)
+        XCTAssertEqual(DayMonitoringManager.historyStart(now: now, manualStop: stop), stop)
+        XCTAssertEqual(DayMonitoringManager.historyStart(now: now, manualStop: nil), now.addingTimeInterval(-90))
+        XCTAssertEqual(DayMonitoringManager.historyStart(now: now, manualStop: stop.addingTimeInterval(-172800)), now.addingTimeInterval(-86400))
+    }
+
+    func testGPSStationarityDoesNotCountCallbackGapsOrUnknownSpeed() {
+        var evidence = DayMonitoringManager.GPSStopEvidence()
+        for t in stride(from: 0.0, through: 80.0, by: 10.0) {
+            evidence.observe(now: t, speed: 0.2, hAcc: 10, speedAccuracy: 0.5, age: 0)
+        }
+        XCTAssertEqual(evidence.stationaryFor(now: 80), 80)
+        XCTAssertEqual(evidence.stationaryFor(now: 100), 0)
+        evidence.observe(now: 100, speed: 10, hAcc: 10, speedAccuracy: 0.5, age: 0)
+        XCTAssertTrue(evidence.movingRecently(now: 100))
+        XCTAssertEqual(evidence.stationaryFor(now: 100), 0)
+        evidence.observe(now: 101, speed: -1, hAcc: 10, speedAccuracy: 0.5, age: 0)
+        XCTAssertFalse(evidence.movingRecently(now: 101))
+        evidence.observe(now: 200, speed: 0, hAcc: 10, speedAccuracy: 0.5, age: 0)
+        evidence.observe(now: 500, speed: 0, hAcc: 10, speedAccuracy: 0.5, age: 0)
+        XCTAssertEqual(evidence.stationaryFor(now: 500), 0)
+    }
+
+    func testHistoricalStationaryEpisodeOverlappingStopRequiresObservedEnd() {
+        let stop = Date(timeIntervalSince1970: 1_800_000_000)
+        let fence = DayMonitoringManager.ManualStopFence(stoppedAt: stop, requiresNonAutomotive: true)
+        let earlier = stop.addingTimeInterval(-20)
+        XCTAssertFalse(fence.permitsRearm(nonAutomotiveStartedAt: earlier, reliable: true))
+        XCTAssertTrue(fence.permitsRearm(nonAutomotiveStartedAt: earlier, reliable: true,
+            observedUntil: stop.addingTimeInterval(60)))
+        XCTAssertFalse(fence.permitsRearm(nonAutomotiveStartedAt: earlier, reliable: false,
+            observedUntil: stop.addingTimeInterval(60)))
+    }
 }
