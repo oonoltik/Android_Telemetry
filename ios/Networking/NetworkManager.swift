@@ -1255,7 +1255,7 @@ if attempt == 0 {
         limit: Int = 30,
         archiveFilter: String? = nil,
         offset: Int = 0,
-        completion: @escaping (Result<[TripSummary], Error>) -> Void
+        completion: @escaping (Result<RecentTripsResponse, Error>) -> Void
     ) {
         Task {
             do {
@@ -1297,7 +1297,7 @@ if attempt == 0 {
                                 if let archiveFilter, decoded.archive_filter != archiveFilter || decoded.offset != offset {
                                     throw NSError(domain: "TripArchiveFilterUnsupported", code: 1)
                                 }
-                                completion(.success(decoded.trips))
+                                completion(.success(decoded))
                             } catch {
                                 completion(.failure(error))
                             }

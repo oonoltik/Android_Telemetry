@@ -179,7 +179,7 @@ struct ContentView: View {
 
                 switch result {
                 case .success(let items):
-                    self.recentTrips = items
+                    self.recentTrips = items.trips
                 case .failure:
                     self.recentTrips = []
                 }

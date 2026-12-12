@@ -39,4 +39,5 @@ struct RecentTripsResponse: Decodable {
     let trips: [TripSummary]
     let archive_filter: String?
     let offset: Int?
+    let total_count: Int?
 }

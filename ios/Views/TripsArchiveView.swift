@@ -38,6 +38,7 @@ struct TripsArchiveView: View {
     @State private var pendingFinishes = 0
     @State private var loadGeneration = UUID()
     @State private var archiveFilter = "distance"
+    @State private var totalCount: Int? = nil
     @State private var nextOffset = 0
     @State private var hasMore = false
     @Environment(\.scenePhase) private var scenePhase
@@ -105,6 +106,14 @@ struct TripsArchiveView: View {
             .pickerStyle(.segmented)
             .padding(.horizontal)
             .onChange(of: archiveFilter) { _ in load() }
+            if let totalCount {
+                Text(String(format: t(.archiveTotalTrips), totalCount))
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .accessibilityIdentifier("trip_archive_total")
+            }
             if pendingFinishes > 0 {
                 HStack {
                     Label(String(format: t(.pendingTripFinishes), pendingFinishes), systemImage: "clock")
@@ -253,7 +262,7 @@ struct TripsArchiveView: View {
     
     private func load(more: Bool = false) {
         if more && (isLoading || !hasMore) { return }
-        if !more { trips = []; nextOffset = 0; hasMore = false }
+        if !more { trips = []; nextOffset = 0; hasMore = false; totalCount = nil }
         let offset = nextOffset
         let filter = archiveFilter
         let generation = UUID()
@@ -280,11 +289,13 @@ struct TripsArchiveView: View {
                 self.isLoading = false
                 self.updatePendingFinishes()
                 switch result {
-                case .success(let items):
+                case .success(let page):
+                    let items = page.trips
                     let existing = Set(self.trips.map { $0.session_id })
                     self.trips.append(contentsOf: items.filter { !existing.contains($0.session_id) })
                     self.nextOffset = offset + items.count
-                    self.hasMore = items.count == 30
+                    self.totalCount = page.total_count.flatMap { $0 >= 0 ? $0 : nil }
+                    self.hasMore = !items.isEmpty && (self.totalCount.map { self.nextOffset < $0 } ?? (items.count == 30))
                     self.errorText = self.trips.isEmpty ? t(.noTripsInArchive) : nil
                 case .failure(let err):
                     if !more { self.trips = [] }

@@ -59,6 +59,7 @@ enum LocalizationKey: String {
     case archiveAllTrips
     case archiveLongTrips
     case archiveLoadMore
+    case archiveTotalTrips
     case archiveSamplesCount
     case archiveNoScore
     case archiveFilterUnavailable
