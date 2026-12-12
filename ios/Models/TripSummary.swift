@@ -29,9 +29,14 @@ struct TripSummary: Identifiable, Decodable {
     let avg_speed_kmh: Double?
     let driving_mode: String?
     let trip_duration_sec: Double?
+    let samples_count: Int?
+    let batches_count: Int?
+    let events_count: Int?
 }
 
 struct RecentTripsResponse: Decodable {
     let status: String
     let trips: [TripSummary]
+    let archive_filter: String?
+    let offset: Int?
 }

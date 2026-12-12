@@ -1,111 +1,119 @@
-//
-//  ManualTripAutoFinish.swift
-//  TelemetryApp
-//
-//  Created by Alex on 24.02.26.
-//
-
 import Foundation
 import CoreMotion
-
+import CoreLocation
 
 extension Notification.Name {
     static let manualTripAutoFinishDidTrigger = Notification.Name("manualTripAutoFinishDidTrigger")
 }
 
+// Evidence is accrued only from consecutive valid GPS observations, never
+// from wall-clock time alone, an unknown classifier, or missing speed.
+struct ManualFinishEvidence {
+    enum Activity: String {
+        case stationary, walking, running, cycling
+        var threshold: TimeInterval { self == .stationary ? 3600 : 180 }
+        func permits(speed: Double) -> Bool {
+            switch self {
+            case .stationary: return speed <= 1
+            case .walking: return (0.3...2.5).contains(speed)
+            case .running: return (0.7...6).contains(speed)
+            case .cycling: return (1...12).contains(speed)
+            }
+        }
+    }
+    struct Decision {
+        let activity: Activity
+        let since: Date
+    }
+    private var activity: Activity?
+    private var activityObserved: Date?
+    private var since: Date?
+    private var last: Date?
+    private var anchor: CLLocation?
+    mutating func resetCandidate() { since = nil; last = nil; anchor = nil }
+    mutating func observeActivity(_ kind: Activity?, highConfidence: Bool, observed: Date) {
+        let next = highConfidence ? kind : nil
+        if let prior = activityObserved, observed < prior { return }
+        if activity != next || next == nil { resetCandidate() }
+        activity = next
+        activityObserved = observed
+    }
+    mutating func observeFix(_ fix: CLLocation, now: Date, suppressed: Bool = false) -> Decision? {
+        guard !suppressed, let activity, let observed = activityObserved,
+              now.timeIntervalSince(observed) >= 0,
+              (-1...5).contains(now.timeIntervalSince(fix.timestamp)),
+              fix.horizontalAccuracy.isFinite, (0...50).contains(fix.horizontalAccuracy),
+              fix.speedAccuracy.isFinite, (0...1.5).contains(fix.speedAccuracy),
+              fix.speed.isFinite, fix.speed >= 0,
+              activity.permits(speed: fix.speed) else {
+            resetCandidate(); return nil
+        }
+        if let last, fix.timestamp <= last { return nil }
+        if let last, fix.timestamp.timeIntervalSince(last) > 20 { resetCandidate() }
+        // A slowly crawling car must not count as an hour at one location.
+        if activity == .stationary, let anchor, fix.distance(from: anchor) > 50 { resetCandidate() }
+        if since == nil { since = fix.timestamp; anchor = fix }
+        last = fix.timestamp
+        guard let since, fix.timestamp.timeIntervalSince(since) >= activity.threshold else { return nil }
+        // For moving non-vehicle classifications require a recent high-confidence
+        // motion observation as well as consistent GPS at the decision boundary.
+        guard activity == .stationary || now.timeIntervalSince(observed) <= 120 else { return nil }
+        return Decision(activity: activity, since: since)
+    }
+}
+
 @MainActor
 final class ManualTripAutoFinish {
-    var suppressAutoFinishWhileDashcamActive: Bool = false
+    var suppressAutoFinishWhileDashcamActive = false {
+        didSet { if suppressAutoFinishWhileDashcamActive { evidence.resetCandidate() } }
+    }
     private let motion = CMMotionActivityManager()
     private let queue = OperationQueue()
-       
-    private var nonAutomotiveSince: Date? = nil
+    private var evidence = ManualFinishEvidence()
     private var isRunning = false
-    private var isAutoStoppingNow = false
+    private var generation = UUID()
+    private var onAutoStop: ((ManualFinishEvidence.Decision) -> Void)?
 
-    // Подберите: 60–120 сек. Я бы оставил 80 как в DayMonitoringManager.
-    var stopConfirmSec: TimeInterval = 150
-    
-    
-
-    func start(
-        currentSpeedKmh: @escaping () -> Double,
-        onAutoStop: @escaping () -> Void
-    ) {
-        guard !isRunning else { return }
+    func start(onAutoStop: @escaping (ManualFinishEvidence.Decision) -> Void) {
+        guard !isRunning, CMMotionActivityManager.isActivityAvailable() else { return }
         isRunning = true
-        nonAutomotiveSince = nil
-
+        evidence = ManualFinishEvidence()
+        generation = UUID()
+        let current = generation
+        self.onAutoStop = onAutoStop
         queue.name = "ManualTripAutoFinish.ActivityQueue"
-
-        guard CMMotionActivityManager.isActivityAvailable() else { return }
-
         motion.startActivityUpdates(to: queue) { [weak self] activity in
-            guard let self, let a = activity else { return }
-
-            let isAutomotive = a.automotive
-            let now = Date()
-
-            Task { @MainActor in
-                guard self.isRunning else { return }
-                let currentSpeed = currentSpeedKmh()
-
-                // Если телефон/машина снова движется заметно — сбрасываем кандидат на автофиниш.
-                if currentSpeed > 7 {
-                    self.nonAutomotiveSince = nil
-                    return
-                }
-
-                if isAutomotive {
-                    self.nonAutomotiveSince = nil
-                    return
-                }
-
-                // Любое НЕ automotive трактуем как кандидат на автофиниш:
-                // walking/running/stationary/unknown/cycling — все ок.
-                if self.nonAutomotiveSince == nil {
-                    self.nonAutomotiveSince = now
-                }
-
-                if let t0 = self.nonAutomotiveSince {
-
-                    let elapsed = now.timeIntervalSince(t0)
-
-                    if elapsed >= self.stopConfirmSec && currentSpeed < 5 {
-                        if self.isAutoStoppingNow { return }
-
-                                                
-                        if self.suppressAutoFinishWhileDashcamActive {
-                            #if DEBUG
-                            print("[AUTO_FINISH] suppressed: dashcam/video mode active")
-                            #endif
-
-                            self.nonAutomotiveSince = nil
-                            return
-                        }
-
-                        self.isAutoStoppingNow = true
-                        self.nonAutomotiveSince = nil
-#if DEBUG
-
-                        print("[AUTO_FINISH] nonAutomotive \(Int(elapsed))s, speed \(String(format: "%.1f", currentSpeed)) km/h -> finish")
-
-#endif
-                        DispatchQueue.main.async {
-                            guard self.isRunning, self.isAutoStoppingNow else { return }
-                            onAutoStop()
-                        }
-                    }
-                }
+            guard let activity else { return }
+            let observed = Date()
+            let kind: ManualFinishEvidence.Activity?
+            if activity.automotive || activity.unknown { kind = nil }
+            else if activity.cycling { kind = .cycling }
+            else if activity.running { kind = .running }
+            else if activity.walking { kind = .walking }
+            else if activity.stationary { kind = .stationary }
+            else { kind = nil }
+            let high = activity.confidence == .high
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.generation == current else { return }
+                self.evidence.observeActivity(kind, highConfidence: high, observed: observed)
             }
         }
     }
 
-    func stop() {
+    func observeLocation(_ fix: CLLocation) {
         guard isRunning else { return }
+        guard let decision = evidence.observeFix(fix, now: Date(), suppressed: suppressAutoFinishWhileDashcamActive) else { return }
+        let callback = onAutoStop
+        stop()
+        FileLogger.shared.log("[MANUAL_AUTO_FINISH] confirmed activity=\(decision.activity.rawValue) threshold_sec=\(Int(decision.activity.threshold))")
+        callback?(decision)
+    }
+
+    func stop() {
         isRunning = false
-        isAutoStoppingNow = false
-        nonAutomotiveSince = nil
+        generation = UUID()
+        onAutoStop = nil
+        evidence = ManualFinishEvidence()
         motion.stopActivityUpdates()
     }
 }

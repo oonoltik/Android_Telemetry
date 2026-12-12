@@ -1117,6 +1117,7 @@ if self.debugPrintsEnabled {
     
     // Manual trip auto-finish (only when trackingMode != "auto")
     private let manualAutoFinish = ManualTripAutoFinish()
+    private var manualFinishDecision: ManualFinishEvidence.Decision?
     
     // Очередь для CoreMotion (20 Гц не на main)
     private let motionQueue: OperationQueue = {
@@ -1738,18 +1739,17 @@ if self.debugPrintsEnabled {
         resetLiveServerMetrics()
         // 🔹 Автофиниш для manual режимов
         manualAutoFinish.stop()
+        manualFinishDecision = nil
         manualAutoFinish.suppressAutoFinishWhileDashcamActive = suppressAutoFinishWhileDashcamActive
 
         if self.trackingMode != "auto" && self.trackingMode != "day_monitoring" {
             let sessionAtStart = sessionId
             manualAutoFinish.start(
-                currentSpeedKmh: { [weak self] in
-                    self?.currentSpeedKmhForAutoFinish ?? 0
-                },
-                onAutoStop: { [weak self] in
+                onAutoStop: { [weak self] decision in
                     guard let self else { return }
                     Task { @MainActor in
                         guard self.isCollectingNow, self.currentSessionId == sessionAtStart else { return }
+                        self.manualFinishDecision = decision
                         NotificationCenter.default.post(name: .manualTripAutoFinishDidTrigger,
                             object: nil, userInfo: ["reason": "auto_stop", "session_id": sessionAtStart])
                     }
@@ -2633,12 +2633,12 @@ if self.debugPrintsEnabled {
         )
     }
 
-    func makeTailActivityContext(windowSec: Double = 120.0, speedGuardResetCount: Int = 0) -> [String: Any] {
+    func makeTailActivityContext(windowSec: Double = 120.0, speedGuardResetCount: Int = 0, includeManualDecision: Bool = false) -> [String: Any] {
         let now = Date()
         let shares = normalizedActivityShares()
         let dominant = dominantActivity(from: shares)
 
-        return [
+        var result: [String: Any] = [
             "window_sec": windowSec,
             "dominant_last_120s": dominant,
             "best_confidence_last_120s": activityBestConfidence,
@@ -2652,6 +2652,13 @@ if self.debugPrintsEnabled {
             "is_automotive_at_finish": activityCurrentType == "automotive",
             "speed_guard_reset_count_last_120s": speedGuardResetCount
         ]
+        if includeManualDecision, let decision = manualFinishDecision {
+            result["manual_finish_activity"] = decision.activity.rawValue
+            if decision.activity != .stationary {
+                result["non_driving_tail_started_at"] = isoFormatter.string(from: decision.since)
+            }
+        }
+        return result
     }
 
     func resetBatchActivityWindow() {
@@ -5126,6 +5133,14 @@ extension SensorManager: CLLocationManagerDelegate {
                 onIdleLocationWake?("standard_location")
             }
             if !isCollectingNow { return }
+        }
+        // Use actual standard-location observations, not the cached speed.
+        if isCollectingNow && trackingMode == "single_trip" {
+            let session = currentSessionId
+            Task { @MainActor [weak self] in
+                guard let self, self.isCollectingNow, self.currentSessionId == session else { return }
+                self.manualAutoFinish.observeLocation(loc)
+            }
         }
         // Diagnostic quality is measured before the existing scoring filter.
         if isCollectingNow {

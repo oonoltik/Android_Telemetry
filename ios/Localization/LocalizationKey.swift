@@ -56,6 +56,12 @@ enum LocalizationKey: String {
 
     // Archive
     case tripArchiveTitle
+    case archiveAllTrips
+    case archiveLongTrips
+    case archiveLoadMore
+    case archiveSamplesCount
+    case archiveNoScore
+    case archiveFilterUnavailable
     case tripDate
     case score
     case km

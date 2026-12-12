@@ -1253,6 +1253,8 @@ if attempt == 0 {
         deviceId: String,
         driverId: String,
         limit: Int = 30,
+        archiveFilter: String? = nil,
+        offset: Int = 0,
         completion: @escaping (Result<[TripSummary], Error>) -> Void
     ) {
         Task {
@@ -1267,6 +1269,10 @@ if attempt == 0 {
                             URLQueryItem(name: "driver_id", value: driverId),
                             URLQueryItem(name: "limit", value: String(max(1, min(30, limit))))
                         ]
+                        if let archiveFilter {
+                            comps.queryItems?.append(URLQueryItem(name: "archive_filter", value: archiveFilter))
+                            comps.queryItems?.append(URLQueryItem(name: "offset", value: String(max(0, offset))))
+                        }
                         url = comps.url!
 
                         var req = URLRequest(url: url)
@@ -1288,6 +1294,9 @@ if attempt == 0 {
                             }
                             do {
                                 let decoded = try JSONDecoder().decode(RecentTripsResponse.self, from: data)
+                                if let archiveFilter, decoded.archive_filter != archiveFilter || decoded.offset != offset {
+                                    throw NSError(domain: "TripArchiveFilterUnsupported", code: 1)
+                                }
                                 completion(.success(decoded.trips))
                             } catch {
                                 completion(.failure(error))

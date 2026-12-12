@@ -1571,7 +1571,7 @@ struct ContentView: View {
 
 #endif
         let deviceContextSnapshot = sensorManager.makeDeviceContextPayload()
-        let tailActivityContext = sensorManager.makeTailActivityContext(windowSec: 120.0)
+        let tailActivityContext = sensorManager.makeTailActivityContext(windowSec: 120.0, includeManualDecision: true)
         
         let tripOwnerDriverId = sensorManager.currentTripOwnerDriverId
         self.stopTripOwnerDriverId = tripOwnerDriverId

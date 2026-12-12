@@ -1,4 +1,5 @@
 import XCTest
+import CoreLocation
 @testable import TelemetryApp
 @MainActor
 final class TripEndReasonTests: XCTestCase {
@@ -147,4 +148,51 @@ final class TripEndReasonTests: XCTestCase {
         XCTAssertFalse(fence.permitsRearm(nonAutomotiveStartedAt: earlier, reliable: false,
             observedUntil: stop.addingTimeInterval(60)))
     }
+
+    func testManualFinishRequiresSixtyMinutesOfContinuousStationaryEvidence() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var evidence = ManualFinishEvidence()
+        evidence.observeActivity(.stationary, highConfidence: true, observed: start)
+        func fix(_ seconds: Double, speed: Double = 0, latitude: Double = 52) -> CLLocation {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: 4),
+                       altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5,
+                       course: 0, courseAccuracy: 1, speed: speed, speedAccuracy: 0.3,
+                       timestamp: start.addingTimeInterval(seconds))
+        }
+        for seconds in stride(from: 0.0, to: 3600.0, by: 10) {
+            XCTAssertNil(evidence.observeFix(fix(seconds), now: start.addingTimeInterval(seconds)))
+        }
+        XCTAssertEqual(evidence.observeFix(fix(3600), now: start.addingTimeInterval(3600))?.activity, .stationary)
+        evidence = ManualFinishEvidence()
+        evidence.observeActivity(.stationary, highConfidence: true, observed: start)
+        XCTAssertNil(evidence.observeFix(fix(0), now: start))
+        XCTAssertNil(evidence.observeFix(fix(3600), now: start.addingTimeInterval(3600)))
+    }
+
+    func testManualFinishWalkingThreeMinutesAndVehicleOrUnknownReset() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var evidence = ManualFinishEvidence()
+        func fix(_ seconds: Double, speed: Double = 1.2, accuracy: Double = 0.3) -> CLLocation {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: 52, longitude: 4),
+                       altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5,
+                       course: 0, courseAccuracy: 1, speed: speed, speedAccuracy: accuracy,
+                       timestamp: start.addingTimeInterval(seconds))
+        }
+        evidence.observeActivity(.walking, highConfidence: true, observed: start)
+        for seconds in stride(from: 0.0, to: 180.0, by: 10) {
+            if seconds == 90 { evidence.observeActivity(.walking, highConfidence: true, observed: start.addingTimeInterval(seconds)) }
+            XCTAssertNil(evidence.observeFix(fix(seconds), now: start.addingTimeInterval(seconds)))
+        }
+        let decision = evidence.observeFix(fix(180), now: start.addingTimeInterval(180))
+        XCTAssertEqual(decision?.activity, .walking)
+        XCTAssertEqual(decision?.since, start)
+        evidence.observeActivity(nil, highConfidence: true, observed: start.addingTimeInterval(181))
+        XCTAssertNil(evidence.observeFix(fix(181), now: start.addingTimeInterval(181)))
+        evidence.observeActivity(.walking, highConfidence: true, observed: start.addingTimeInterval(182))
+        XCTAssertNil(evidence.observeFix(fix(182, speed: 15), now: start.addingTimeInterval(182)))
+        XCTAssertNil(evidence.observeFix(fix(183, accuracy: -1), now: start.addingTimeInterval(183)))
+        evidence.observeActivity(.stationary, highConfidence: false, observed: start.addingTimeInterval(184))
+        XCTAssertNil(evidence.observeFix(fix(184, speed: 0), now: start.addingTimeInterval(184)))
+    }
+
 }

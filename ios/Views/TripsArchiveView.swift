@@ -18,6 +18,7 @@ struct TripsArchiveView: View {
     }
     
     private func localizedArchiveError(_ error: Error) -> String {
+        if (error as NSError).domain == "TripArchiveFilterUnsupported" { return t(.archiveFilterUnavailable) }
         let raw = (error as NSError).localizedDescription.lowercased()
         
         if raw.contains("device is not authorized for this driver_id") {
@@ -36,6 +37,9 @@ struct TripsArchiveView: View {
     @State private var errorText: String? = nil
     @State private var pendingFinishes = 0
     @State private var loadGeneration = UUID()
+    @State private var archiveFilter = "distance"
+    @State private var nextOffset = 0
+    @State private var hasMore = false
     @Environment(\.scenePhase) private var scenePhase
     private func updatePendingFinishes() {
         pendingFinishes = NetworkManager.shared.pendingFinishCount(
@@ -61,7 +65,7 @@ struct TripsArchiveView: View {
     }
     
     private func formatDate(_ iso: String) -> String {
-        if let date = isoParser.date(from: iso) {
+        if let date = isoParser.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) {
             return displayFormatter.string(from: date)
         }
         return iso   // fallback, если вдруг формат не распарсился
@@ -94,6 +98,13 @@ struct TripsArchiveView: View {
     
     var body: some View {
         VStack {
+            Picker(t(.tripArchiveTitle), selection: $archiveFilter) {
+                Text(t(.archiveAllTrips)).tag("all")
+                Text(t(.archiveLongTrips)).tag("distance")
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .onChange(of: archiveFilter) { _ in load() }
             if pendingFinishes > 0 {
                 HStack {
                     Label(String(format: t(.pendingTripFinishes), pendingFinishes), systemImage: "clock")
@@ -136,7 +147,8 @@ struct TripsArchiveView: View {
                 .padding(.bottom, 8)
             }
             
-            List(trips) { trip in
+            List {
+              ForEach(trips) { trip in
                 NavigationLink {
                     TripReportLoaderView(
                         sessionId: trip.session_id,
@@ -147,7 +159,7 @@ struct TripsArchiveView: View {
                     }
                 } label: {
                     HStack(alignment: .top, spacing: 10) {
-                        let scoreValue = trip.score_v2 ?? trip.trip_score
+                        let scoreValue = trip.score_v2
                         
                         Circle()
                             .fill(tripBadgeColor(score: scoreValue))
@@ -161,7 +173,7 @@ struct TripsArchiveView: View {
                                     .lineLimit(1)
                             }
                             
-                            if let ended = trip.received_ended_at ?? trip.client_ended_at {
+                            if let ended = trip.client_ended_at ?? trip.received_ended_at {
                                 Text("\(t(.tripDate)): \(formatDate(ended))")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
@@ -171,6 +183,8 @@ struct TripsArchiveView: View {
                                 if let score = scoreValue {
                                     Text(String(format: "\(t(.score)): %.2f", score))
                                         .foregroundColor(.secondary)
+                                } else {
+                                    Text(t(.archiveNoScore)).foregroundColor(.secondary)
                                 }
                                 
                                 if let mode = trip.driving_mode {
@@ -189,10 +203,25 @@ struct TripsArchiveView: View {
                                 }
                             }
                             .font(.caption)
+                            HStack(spacing: 12) {
+                                if let seconds = trip.trip_duration_sec, seconds.isFinite, seconds >= 0, seconds < Double(Int.max) {
+                                    Text(String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60))
+                                }
+                                if let samples = trip.samples_count {
+                                    Text(String(format: t(.archiveSamplesCount), samples))
+                                }
+                            }
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                         }
                     }
                     .padding(.vertical, 4)
                 }
+              }
+              if hasMore {
+                  Button(t(.archiveLoadMore)) { load(more: true) }
+                      .disabled(isLoading)
+              }
             }
         }
         .navigationTitle(t(.tripArchiveTitle))
@@ -222,7 +251,11 @@ struct TripsArchiveView: View {
     
     
     
-    private func load() {
+    private func load(more: Bool = false) {
+        if more && (isLoading || !hasMore) { return }
+        if !more { trips = []; nextOffset = 0; hasMore = false }
+        let offset = nextOffset
+        let filter = archiveFilter
         let generation = UUID()
         loadGeneration = generation
         isLoading = true
@@ -238,7 +271,9 @@ struct TripsArchiveView: View {
         NetworkManager.shared.fetchRecentTrips(
             deviceId: sensorManager.deviceIdForDisplay,
             driverId: effectiveDriverId,
-            limit: 30
+            limit: 30,
+            archiveFilter: filter,
+            offset: offset
         ) { result in
             DispatchQueue.main.async {
                 guard self.loadGeneration == generation else { return }
@@ -246,10 +281,13 @@ struct TripsArchiveView: View {
                 self.updatePendingFinishes()
                 switch result {
                 case .success(let items):
-                    self.trips = items
-                    self.errorText = items.isEmpty ? t(.noTripsInArchive) : nil
+                    let existing = Set(self.trips.map { $0.session_id })
+                    self.trips.append(contentsOf: items.filter { !existing.contains($0.session_id) })
+                    self.nextOffset = offset + items.count
+                    self.hasMore = items.count == 30
+                    self.errorText = self.trips.isEmpty ? t(.noTripsInArchive) : nil
                 case .failure(let err):
-                    self.trips = []
+                    if !more { self.trips = [] }
                     self.errorText = localizedArchiveError(err)
                 }
             }
