@@ -8,7 +8,7 @@ import com.alex.android_telemetry.telemetry.trips.api.PendingTripFinishDto
 import com.alex.android_telemetry.telemetry.trips.api.TripApi
 import com.alex.android_telemetry.telemetry.trips.api.TripApiException
 import com.alex.android_telemetry.telemetry.trips.api.TripReportDto
-import com.alex.android_telemetry.telemetry.trips.api.TripSummaryDto
+import com.alex.android_telemetry.telemetry.trips.api.RecentTripsResponseDto
 import com.alex.android_telemetry.telemetry.trips.finish.FinishRetryGateway
 import com.alex.android_telemetry.telemetry.trips.storage.PendingTripFinishGateway
 import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryStatsReader
@@ -546,7 +546,7 @@ class TripFinishManagerLifecycleTest {
             limit: Int,
             archiveFilter: String?,
             offset: Int,
-        ): List<TripSummaryDto> = emptyList()
+        ): RecentTripsResponseDto = RecentTripsResponseDto("ok", emptyList())
 
         override suspend fun fetchDriverHome(
             deviceId: String,

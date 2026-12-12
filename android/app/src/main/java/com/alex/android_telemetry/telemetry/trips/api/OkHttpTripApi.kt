@@ -28,7 +28,7 @@ class OkHttpTripApi(
         limit: Int,
         archiveFilter: String?,
         offset: Int,
-    ): List<TripSummaryDto> = withContext(Dispatchers.IO) {
+    ): RecentTripsResponseDto = withContext(Dispatchers.IO) {
         val bearer = authTokenProvider(deviceId)
 
         val uri = Uri.parse("${baseUrl.trimEnd('/')}/trips/recent")
@@ -70,7 +70,7 @@ class OkHttpTripApi(
             if (archiveFilter != null && (decoded.archiveFilter != archiveFilter || decoded.offset != offset)) {
                 throw IllegalStateException("archive_filter_unsupported")
             }
-            decoded.trips
+            decoded
         }
     }
 

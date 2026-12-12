@@ -23,7 +23,7 @@ class TripRepository(
     private val tripFinishManager: TripFinishManager,
 ) {
     suspend fun fetchRecentTrips(deviceId: String, driverId: String, limit: Int = 30): List<TripSummaryDto> {
-        return tripApi.fetchRecentTrips(deviceId, driverId, limit)
+        return tripApi.fetchRecentTrips(deviceId, driverId, limit).trips
     }
 
     suspend fun fetchDriverHome(deviceId: String, driverId: String?): DriverHomeResponseDto {

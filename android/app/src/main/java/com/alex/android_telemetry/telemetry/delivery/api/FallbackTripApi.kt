@@ -44,7 +44,7 @@ class FallbackTripApi(
         limit: Int,
         archiveFilter: String?,
         offset: Int,
-    ): List<TripSummaryDto> {
+    ): RecentTripsResponseDto {
         return tryPrimaryThenFallback(
             primaryCall = { primary.fetchRecentTrips(deviceId, driverId, limit, archiveFilter, offset) },
             fallbackCall = { fallback.fetchRecentTrips(deviceId, driverId, limit, archiveFilter, offset) },

@@ -76,6 +76,7 @@ fun TripsArchiveScreen(
     var loadedOnce by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var archiveFilter by remember { mutableStateOf("distance") }
+    var totalCount by remember { mutableStateOf<Int?>(null) }
     var nextOffset by remember { mutableIntStateOf(0) }
     var hasMore by remember { mutableStateOf(false) }
     var loadGeneration by remember { mutableIntStateOf(0) }
@@ -85,7 +86,7 @@ fun TripsArchiveScreen(
 
     fun loadArchive(append: Boolean = false) {
         if (append && (loading || !hasMore)) return
-        if (!append) { trips = emptyList(); nextOffset = 0; hasMore = false; loadedOnce = false }
+        if (!append) { trips = emptyList(); nextOffset = 0; hasMore = false; loadedOnce = false; totalCount = null }
         val generation = ++loadGeneration
         val offset = nextOffset
         val filter = archiveFilter
@@ -102,9 +103,10 @@ fun TripsArchiveScreen(
                     offset = offset,
                 )
                 if (generation != loadGeneration) return@launch
-                trips = (trips + page).distinctBy { it.sessionId }
-                nextOffset = offset + page.size
-                hasMore = page.size == 30
+                trips = (trips + page.trips).distinctBy { it.sessionId }
+                nextOffset = offset + page.trips.size
+                totalCount = page.totalCount?.takeIf { it >= 0 }
+                hasMore = page.trips.isNotEmpty() && (totalCount?.let { nextOffset < it } ?: (page.trips.size == 30))
                 loadedOnce = true
             } catch (t: Throwable) {
                 if (generation != loadGeneration) return@launch
@@ -156,6 +158,8 @@ fun TripsArchiveScreen(
             FilterChip(selected = archiveFilter == "all", onClick = { if (archiveFilter != "all") { archiveFilter = "all"; loadArchive() } }, label = { Text(stringResource(R.string.trips_archive_all)) })
             FilterChip(selected = archiveFilter == "distance", onClick = { if (archiveFilter != "distance") { archiveFilter = "distance"; loadArchive() } }, label = { Text(stringResource(R.string.trips_archive_long)) })
         }
+
+        totalCount?.let { SwiftReportCaption(stringResource(R.string.trips_archive_total, it)) }
 
         when {
             loading && !loadedOnce -> {

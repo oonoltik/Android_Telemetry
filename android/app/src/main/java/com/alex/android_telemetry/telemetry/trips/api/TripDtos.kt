@@ -144,6 +144,7 @@ data class RecentTripsResponseDto(
     @SerialName("trips") val trips: List<TripSummaryDto>,
     @SerialName("archive_filter") val archiveFilter: String? = null,
     @SerialName("offset") val offset: Int? = null,
+    @SerialName("total_count") val totalCount: Int? = null,
 )
 
 @Serializable
