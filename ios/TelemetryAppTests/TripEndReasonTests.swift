@@ -20,6 +20,86 @@ final class TripEndReasonTests: XCTestCase {
         }
     }
 
+    private func startGateFix(_ start: Date, seconds: Double, meters: Double,
+                              speed: Double = 8, hAcc: Double = 3, speedAcc: Double = 0.5) -> CLLocation {
+        CLLocation(coordinate: .init(latitude: 52 + meters/111195, longitude: 4),
+            altitude: 0, horizontalAccuracy: hAcc, verticalAccuracy: 5, course: 0,
+            courseAccuracy: 1, speed: speed, speedAccuracy: speedAcc,
+            timestamp: start.addingTimeInterval(seconds))
+    }
+
+    func testAutomaticStartGateRejectsStationaryAndUnknownSpeed() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var evidence = AutoTripGPSStartEvidence()
+        for seconds in 0...90 {
+            let at = start.addingTimeInterval(Double(seconds))
+            let speed = seconds % 2 == 0 ? 0.94 : -1
+            evidence.observe(startGateFix(start, seconds: Double(seconds), meters: Double(seconds % 3),
+                                         speed: speed, speedAcc: 1), now: at)
+            XCTAssertFalse(evidence.canConfirm(now: at))
+        }
+    }
+
+    func testAutomaticStartGateRejectsCachedFixesAndStationaryFalseSpeed() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var evidence = AutoTripGPSStartEvidence()
+        for seconds in 0...20 {
+            let at = start.addingTimeInterval(Double(seconds))
+            evidence.observe(startGateFix(start, seconds: 0, meters: 0), now: at)
+            XCTAssertFalse(evidence.canConfirm(now: at))
+        }
+        evidence = AutoTripGPSStartEvidence()
+        for seconds in 0...20 {
+            let at = start.addingTimeInterval(Double(seconds))
+            evidence.observe(startGateFix(start, seconds: Double(seconds), meters: 0), now: at)
+            XCTAssertFalse(evidence.canConfirm(now: at))
+        }
+    }
+
+    func testAutomaticStartGateRejectsGpsJumpsAndInaccurateFixes() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var evidence = AutoTripGPSStartEvidence()
+        for seconds in 0...20 {
+            let at = start.addingTimeInterval(Double(seconds))
+            evidence.observe(startGateFix(start, seconds: Double(seconds), meters: Double(seconds % 2) * 500), now: at)
+            XCTAssertFalse(evidence.canConfirm(now: at))
+        }
+        evidence = AutoTripGPSStartEvidence()
+        for seconds in 0...20 {
+            let at = start.addingTimeInterval(Double(seconds))
+            evidence.observe(startGateFix(start, seconds: Double(seconds), meters: Double(seconds) * 8,
+                                         hAcc: 100), now: at)
+            XCTAssertFalse(evidence.canConfirm(now: at))
+        }
+    }
+
+    func testAutomaticStartGateConfirmsSustainedMovementAndExpires() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var evidence = AutoTripGPSStartEvidence()
+        for seconds in 0...8 {
+            let at = start.addingTimeInterval(Double(seconds))
+            evidence.observe(startGateFix(start, seconds: Double(seconds), meters: Double(seconds) * 8), now: at)
+            XCTAssertEqual(evidence.canConfirm(now: at), seconds == 8)
+        }
+        XCTAssertFalse(evidence.canConfirm(now: start.addingTimeInterval(14)))
+        evidence.observe(startGateFix(start, seconds: 30, meters: 240), now: start.addingTimeInterval(30))
+        XCTAssertFalse(evidence.canConfirm(now: start.addingTimeInterval(30)))
+    }
+
+    func testAutomaticStartGateNeedsFreshMovementAfterStationaryStop() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var evidence = AutoTripGPSStartEvidence()
+        for seconds in 0...8 {
+            let at = start.addingTimeInterval(Double(seconds))
+            evidence.observe(startGateFix(start, seconds: Double(seconds), meters: Double(seconds) * 8), now: at)
+        }
+        XCTAssertTrue(evidence.canConfirm(now: start.addingTimeInterval(8)))
+        evidence.observe(startGateFix(start, seconds: 9, meters: 64, speed: 0), now: start.addingTimeInterval(9))
+        XCTAssertFalse(evidence.canConfirm(now: start.addingTimeInterval(9)))
+        evidence.observe(startGateFix(start, seconds: 10, meters: 72), now: start.addingTimeInterval(10))
+        XCTAssertFalse(evidence.canConfirm(now: start.addingTimeInterval(10)))
+    }
+
     func testAutomaticStartRejectsStaleConfirmationAfterSuspension() {
         XCTAssertFalse(AutoTripActivityTiming.canConfirmStart(now: 179, since: 10, observedAt: 10))
         XCTAssertTrue(AutoTripActivityTiming.canConfirmStart(now: 179, since: 10, observedAt: 178))

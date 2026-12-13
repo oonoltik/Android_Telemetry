@@ -24,6 +24,56 @@ enum AutoTripActivityTiming {
     }
 }
 
+/// A classification alone cannot start recording. Only distinct fresh navigation
+/// fixes with coherent speed and displacement can confirm actual movement.
+struct AutoTripGPSStartEvidence {
+    private var anchor: CLLocation?
+    private var previous: CLLocation?
+    private var count = 0
+    private var pathMeters = 0.0
+
+    mutating func observe(_ fix: CLLocation, now: Date) {
+        if let previous, fix.timestamp <= previous.timestamp { return }
+        guard (-1...5).contains(now.timeIntervalSince(fix.timestamp)),
+              CLLocationCoordinate2DIsValid(fix.coordinate),
+              fix.horizontalAccuracy.isFinite, (0...30).contains(fix.horizontalAccuracy),
+              fix.speedAccuracy.isFinite, (0...2.5).contains(fix.speedAccuracy),
+              fix.speed.isFinite, fix.speed >= 3, fix.speed <= 70,
+              fix.speed - 2 * fix.speedAccuracy >= 1.5 else {
+            self = AutoTripGPSStartEvidence()
+            return
+        }
+        if let previous, let anchor {
+            let dt = fix.timestamp.timeIntervalSince(previous.timestamp)
+            let distance = previous.distance(from: fix)
+            let expected = (previous.speed + fix.speed) * 0.5 * dt
+            if dt > 0 && dt <= 12, fix.timestamp.timeIntervalSince(anchor.timestamp) <= 45,
+               distance.isFinite, distance <= 70 * dt,
+               abs(distance - expected) <= max(5, expected * 0.65 + min(12, previous.horizontalAccuracy + fix.horizontalAccuracy)) {
+                self.previous = fix
+                count += 1
+                pathMeters += distance
+                return
+            }
+        }
+        anchor = fix
+        previous = fix
+        count = 1
+        pathMeters = 0
+    }
+
+    func canConfirm(now: Date) -> Bool {
+        guard let anchor, let previous, count >= 3,
+              (-1...5).contains(now.timeIntervalSince(previous.timestamp)),
+              previous.timestamp.timeIntervalSince(anchor.timestamp) >= 8 else { return false }
+        let displacement = anchor.distance(from: previous)
+        // Repeated coordinates, oscillating drift and isolated jumps cannot
+        // establish a sustained departure. Allow turns along a real route.
+        return displacement.isFinite && displacement >= max(30, anchor.horizontalAccuracy + previous.horizontalAccuracy)
+            && displacement >= pathMeters * 0.4
+    }
+}
+
 @MainActor
 final class DayMonitoringManager: ObservableObject {
     static let shared = DayMonitoringManager(sensorManager: SensorManager.shared)
@@ -44,6 +94,34 @@ final class DayMonitoringManager: ObservableObject {
     private let manualStopFenceKey = "auto_monitoring_manual_stop_fence_v1"
     private var lastReadiness: String?
     private var gpsStopEvidence = GPSStopEvidence()
+    private var gpsStartEvidence = AutoTripGPSStartEvidence()
+    private var gpsProbeStartedUptime: TimeInterval?
+    private var gpsProbeEndedUptime: TimeInterval?
+    private let gpsProbeDuration: TimeInterval = 45
+    private let gpsProbeCooldown: TimeInterval = 20
+
+    private func cancelGPSStartProbe(reason: String) {
+        if gpsProbeStartedUptime != nil {
+            gpsProbeEndedUptime = ProcessInfo.processInfo.systemUptime
+            sensorManager.setAutoStartLocationProbe(false)
+            FileLogger.shared.log("[AUTO_START_GATE] probe_end reason=\(reason)")
+        }
+        gpsProbeStartedUptime = nil
+        gpsStartEvidence = AutoTripGPSStartEvidence()
+    }
+
+    private func ensureGPSStartProbe(now: TimeInterval) {
+        if let started = gpsProbeStartedUptime {
+            if now - started >= gpsProbeDuration { cancelGPSStartProbe(reason: "timeout") }
+            return
+        }
+        if let ended = gpsProbeEndedUptime, now - ended < gpsProbeCooldown { return }
+        gpsStartEvidence = AutoTripGPSStartEvidence()
+        gpsProbeStartedUptime = now
+        sensorManager.setAutoStartLocationProbe(true)
+        FileLogger.shared.log("[AUTO_START_GATE] probe_begin")
+    }
+
     private var motionSubscribed = false
 
     // Runs at process launch, including a Core Location relaunch without a scene.
@@ -362,6 +440,9 @@ final class DayMonitoringManager: ObservableObject {
         gpsStopEvidence.observe(now: now, speed: location.speed,
             hAcc: location.horizontalAccuracy, speedAccuracy: location.speedAccuracy,
             age: Date().timeIntervalSince(location.timestamp))
+        if gpsProbeStartedUptime != nil, state == .idle, !sensorManager.isCollectingNow {
+            gpsStartEvidence.observe(location, now: Date())
+        }
         // Re-arm after an actually observed stop, but still require a newer
         // automotive episode. A GPS fix alone never starts a trip.
         if awaitingNonAutomotiveAfterManualStop, !sensorManager.isCollectingNow,
@@ -464,6 +545,7 @@ final class DayMonitoringManager: ObservableObject {
     }
 
     private func resetActivityCandidate() {
+        cancelGPSStartProbe(reason: "candidate_reset")
         lastActivityStartDate = nil
         lastActivityObservedUptime = nil
         lastAutomotive = nil
@@ -526,7 +608,9 @@ final class DayMonitoringManager: ObservableObject {
         }
         lastActivityStartDate = activity.startDate
         lastActivityText = formatActivity(activity)
-        let automotive = activity.automotive && (state == .inTrip || activity.confidence != .low)
+        let contradictoryStart = activity.stationary || activity.walking || activity.running || activity.cycling || activity.unknown
+        let automotive = activity.automotive && (state == .inTrip || (activity.confidence != .low && !contradictoryStart))
+        if state == .idle && !automotive { cancelGPSStartProbe(reason: "non_vehicle_activity") }
         let now = ProcessInfo.processInfo.systemUptime
         if ownsActiveTrip && !activity.automotive && !isReliableNonAutomotive(activity) {
             // Unknown/low-confidence motion is not a confirmed stop.
@@ -560,25 +644,43 @@ final class DayMonitoringManager: ObservableObject {
             state = .idle
         }
 
-        guard !awaitingNonAutomotiveAfterManualStop else { return }
+        guard !awaitingNonAutomotiveAfterManualStop else {
+            cancelGPSStartProbe(reason: "manual_stop_fence")
+            return
+        }
         if sensorManager.isCollectingNow && !ownsActiveTrip {
+            cancelGPSStartProbe(reason: "manual_trip")
             automotiveUptime = nil
             nonAutomotiveUptime = nil
             lastAutomotive = nil
             return
         }
 
-        guard !sensorManager.isTripTransitioning else { return }
+        guard !sensorManager.isTripTransitioning else {
+            cancelGPSStartProbe(reason: "trip_transition")
+            return
+        }
 
         let now = ProcessInfo.processInfo.systemUptime
-        if lastAutomotive == true, state == .idle,
-           CMMotionActivityManager.authorizationStatus() == .authorized,
-           sensorManager.isLocationAlwaysAuthorized,
-           sensorManager.canRecordAutomaticTripLocally,
-           let since = automotiveUptime, let observed = lastActivityObservedUptime,
-           AutoTripActivityTiming.canConfirmStart(now: now, since: since, observedAt: observed,
-                                                  threshold: startConfirmSec) {
-            startTripAuto()
+        if state == .idle {
+            guard lastAutomotive == true,
+                  CMMotionActivityManager.authorizationStatus() == .authorized,
+                  sensorManager.isLocationAlwaysAuthorized,
+                  sensorManager.canRecordAutomaticTripLocally,
+                  let since = automotiveUptime, let observed = lastActivityObservedUptime,
+                  now >= observed, now - observed <= 30 else {
+                cancelGPSStartProbe(reason: "no_fresh_vehicle_activity")
+                return
+            }
+            ensureGPSStartProbe(now: now)
+            if let started = gpsProbeStartedUptime, now - started < gpsProbeDuration,
+               AutoTripActivityTiming.canConfirmStart(now: now, since: since, observedAt: observed,
+                                                      threshold: startConfirmSec),
+               gpsStartEvidence.canConfirm(now: Date()) {
+                FileLogger.shared.log("[AUTO_START_GATE] confirmed coherent_gps_motion")
+                cancelGPSStartProbe(reason: "confirmed")
+                startTripAuto()
+            }
         } else if state == .inTrip && ownsActiveTrip {
             if gpsStopEvidence.movingRecently(now: now) {
                 if lastAutomotive == false { nonAutomotiveUptime = now }

@@ -755,6 +755,7 @@ final class SensorManager: NSObject, ObservableObject {
     // Day monitoring should keep app alive in background (low-power)
     private var dayMonitoringKeepAliveEnabled: Bool = false
     private var idleStandardLocationRunning = false
+    private var autoStartLocationProbe = false
     private lazy var significantLocationManager = CLLocationManager()
     private var significantLocationRegistered = false
     private var backgroundLocationSession: AnyObject?
@@ -1834,6 +1835,7 @@ if self.debugPrintsEnabled {
 
 
         // 3) Location manager tuning (как у вас)
+        autoStartLocationProbe = false
         locationManager.delegate = self
         locationManager.activityType = .automotiveNavigation
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
@@ -2315,6 +2317,23 @@ if self.debugPrintsEnabled {
         }
     }
 
+    /// Short navigation-accuracy probe while a fresh automotive candidate is
+    /// being verified. This is not a trip and emits no trip samples.
+    func setAutoStartLocationProbe(_ enabled: Bool) {
+        guard autoStartLocationProbe != enabled else { return }
+        autoStartLocationProbe = enabled
+        guard !isCollectingNow, dayMonitoringKeepAliveEnabled,
+              locationManager.authorizationStatus == .authorizedAlways else { return }
+        applyIdleLocationProfile()
+    }
+
+    private func applyIdleLocationProfile() {
+        locationManager.activityType = .otherNavigation
+        locationManager.desiredAccuracy = autoStartLocationProbe ? kCLLocationAccuracyBest : kCLLocationAccuracyHundredMeters
+        locationManager.distanceFilter = autoStartLocationProbe ? kCLDistanceFilterNone : 50
+        locationManager.pausesLocationUpdatesAutomatically = false
+    }
+
     private func startIdleBackgroundLocationIfNeeded() {
         refreshSignificantLocationRegistration()
         guard !isCollectingNow else { return }
@@ -2324,16 +2343,14 @@ if self.debugPrintsEnabled {
             return
         }
         guard !idleStandardLocationRunning else { return }
-        locationManager.activityType = .otherNavigation
-        locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-        locationManager.distanceFilter = 50
-        locationManager.pausesLocationUpdatesAutomatically = false
+        applyIdleLocationProfile()
         idleStandardLocationRunning = true
         startStandardLocationIfNeeded()
         FileLogger.shared.log("[MONITOR] idle standard_location started background=\(locationManager.allowsBackgroundLocationUpdates) significant=\(significantLocationRegistered)")
     }
 
     private func stopIdleBackgroundLocation() {
+        autoStartLocationProbe = false
         refreshSignificantLocationRegistration()
         if standardLocationRunning && !isCollectingNow {
             stopStandardLocation()
