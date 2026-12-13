@@ -22,6 +22,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -155,8 +157,24 @@ fun TripsArchiveScreen(
     ) {
         ArchiveHeader(onBack = onBack)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = archiveFilter == "all", onClick = { if (archiveFilter != "all") { archiveFilter = "all"; loadArchive() } }, label = { Text(stringResource(R.string.trips_archive_all)) })
-            FilterChip(selected = archiveFilter == "distance", onClick = { if (archiveFilter != "distance") { archiveFilter = "distance"; loadArchive() } }, label = { Text(stringResource(R.string.trips_archive_long)) })
+            val colors = FilterChipDefaults.filterChipColors(
+                containerColor = Color.White, labelColor = Color(0xFF3C3C43),
+                selectedContainerColor = Color(0xFFD1D1D6), selectedLabelColor = Color.Black,
+            )
+            FilterChip(
+                selected = archiveFilter == "all",
+                onClick = { if (archiveFilter != "all") { archiveFilter = "all"; loadArchive() } },
+                label = { Text(stringResource(R.string.trips_archive_all)) },
+                colors = colors,
+                border = if (archiveFilter == "all") BorderStroke(1.5.dp, Color(0xFF636366)) else null,
+            )
+            FilterChip(
+                selected = archiveFilter == "distance",
+                onClick = { if (archiveFilter != "distance") { archiveFilter = "distance"; loadArchive() } },
+                label = { Text(stringResource(R.string.trips_archive_long)) },
+                colors = colors,
+                border = if (archiveFilter == "distance") BorderStroke(1.5.dp, Color(0xFF636366)) else null,
+            )
         }
 
         totalCount?.let { SwiftReportCaption(stringResource(R.string.trips_archive_total, it)) }
@@ -748,7 +766,7 @@ private fun SwiftReportMainSheet(
     calculationState: TripReportCalculationState?,
     onRefresh: () -> Unit,
 ) {
-    val score = report.scoreV2 ?: report.tripScore
+    val score = report.scoreV2
     var showImpactDetails by remember { mutableStateOf(false) }
     var showFullDetails by remember { mutableStateOf(false) }
 
@@ -791,7 +809,7 @@ private fun SwiftReportMainSheet(
         )
 
         Text(
-            text = "${formatScore(score)} / 100",
+            text = if (score != null) "${formatScore(score)} / 100" else stringResource(R.string.trips_archive_no_score),
             color = Color(0xFFF28C28),
             fontSize = 62.sp,
             fontWeight = FontWeight.Bold,
@@ -827,35 +845,38 @@ private fun SwiftReportMainSheet(
             textAlign = TextAlign.Center,
         )
 
-        ProgressBar(((score ?: 0.0) / 100.0).toFloat())
+        if (score != null) {
+            ProgressBar((score / 100.0).toFloat())
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "🚗",
-                fontSize = 20.sp,
-                modifier = Modifier.width(54.dp),
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "🚗",
+                    fontSize = 20.sp,
+                    modifier = Modifier.width(54.dp),
+                )
 
-            Text(
-                text = scoreBandCurrentRu(score),
-                color = Color(0xFFF28C28),
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-            )
+                Text(
+                    text = scoreBandCurrentRu(score),
+                    color = Color(0xFFF28C28),
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
 
-            Spacer(modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.weight(1f))
 
-            Text(
-                text = scoreBandNextRu(score),
-                color = Color(0xFF8A8A8E),
-                fontSize = 14.sp,
-                maxLines = 1,
-                softWrap = false,
-            )
+                Text(
+                    text = scoreBandNextRu(score),
+                    color = Color(0xFF8A8A8E),
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+
         }
 
         SwiftDivider()
@@ -1559,7 +1580,7 @@ private fun calculateTripComparison(
 }
 
 private fun comparableScore(trip: TripSummaryDto): Double? {
-    return trip.scoreV2 ?: trip.tripScore
+    return trip.scoreV2
 }
 
 private fun percentBetterThan(

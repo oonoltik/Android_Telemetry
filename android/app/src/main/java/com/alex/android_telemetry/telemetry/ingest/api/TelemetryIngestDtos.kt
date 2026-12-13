@@ -49,6 +49,7 @@ data class TelemetrySampleDto(
     @SerialName("a_long_g") val aLongG: Double? = null,
     @SerialName("a_lat_g") val aLatG: Double? = null,
     @SerialName("a_vert_g") val aVertG: Double? = null,
+    @SerialName("gps_fix_ts") val gpsFixTs: String? = null,
 )
 
 @Serializable

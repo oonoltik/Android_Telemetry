@@ -169,6 +169,11 @@ class TelemetryOrchestrator(
     private var lastCanonicalFrameAtMs: Long? = null
 
     private val manualFinishEvidence = ManualFinishEvidence()
+    private var lastStillnessDiagnosticMs = Long.MIN_VALUE
+    private var stillnessMotionWindowMs: Long? = null
+    private var stillnessMaxAccel = 0.0
+    private var stillnessMaxRotation = 0.0
+
 
     private var collectionJob: Job? = null
     private val flushMutex = Mutex()
@@ -396,6 +401,9 @@ class TelemetryOrchestrator(
         tripMetricsAccumulator.reset()
 
         manualFinishEvidence.reset()
+        stillnessMotionWindowMs = null
+        stillnessMaxAccel = 0.0; stillnessMaxRotation = 0.0
+        lastStillnessDiagnosticMs = Long.MIN_VALUE
 
         val started = stateMachine.start(mode, now).copy(dayMonitoringEnabled = current.dayMonitoringEnabled)
         mutableState.emit(started)
@@ -536,12 +544,13 @@ class TelemetryOrchestrator(
                 tripSummary = null,
                 tripMetricsRaw = null,
                 deviceContext = null,
-                tailActivityContext = manualDecision?.let { decision ->
-                    kotlinx.serialization.json.buildJsonObject {
+                tailActivityContext = kotlinx.serialization.json.buildJsonObject {
+                    put("movement_filter_version", kotlinx.serialization.json.JsonPrimitive(1))
+                    manualDecision?.let { decision ->
                         put("manual_finish_activity", kotlinx.serialization.json.JsonPrimitive(decision.activity.name.lowercase()))
-                        if (decision.activity != ManualFinishEvidence.Activity.STATIONARY) {
-                            put("non_driving_tail_started_at", kotlinx.serialization.json.JsonPrimitive(decision.since.toString()))
-                        }
+                        val key = if (decision.activity == ManualFinishEvidence.Activity.STATIONARY)
+                            "stationary_started_at" else "non_driving_tail_started_at"
+                        put(key, kotlinx.serialization.json.JsonPrimitive(decision.since.toString()))
                     }
                 },
             )
@@ -801,7 +810,10 @@ class TelemetryOrchestrator(
                 // The accelerometer stream is the only canonical TelemetryFrame clock.
                 // Gyro/location callbacks only refresh their latest snapshots.
                 if (shouldEmitCanonicalFrame(sample.timestamp)) {
-                    onCanonicalFrameTick(sample.timestamp)
+                    onCanonicalFrameTick(sample.timestamp)?.let { (session, decision) ->
+                        Log.d("TelemetryTrip", "manualAutoFinish(): confirmed activity=${decision.activity} thresholdMs=${decision.activity.thresholdMs}")
+                        finishTripInternal(FinishReason.AUTO_STOP, kotlinx.datetime.Clock.System.now(), session, decision)
+                    }
                 }
             }.launchIn(this)
 
@@ -866,9 +878,37 @@ class TelemetryOrchestrator(
         return true
     }
 
-    private suspend fun onCanonicalFrameTick(now: Instant): Unit = recordingMutex.withLock {
+    private suspend fun onCanonicalFrameTick(now: Instant): Pair<String, ManualFinishEvidence.Decision>? = recordingMutex.withLock {
         val current = state.value
-        if (current.telemetryMode != TelemetryMode.COLLECTING) return
+        if (current.telemetryMode != TelemetryMode.COLLECTING) return@withLock null
+        var stillnessDecision: ManualFinishEvidence.Decision? = null
+        if (current.trackingMode == TrackingMode.SINGLE_TRIP) {
+            val t = now.toEpochMilliseconds()
+            val accel = latestAccel
+            val gyro = latestGyro
+            fun norm(x: Double?, y: Double?, z: Double?): Double =
+                if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite())
+                    kotlin.math.sqrt(x*x+y*y+z*z) else Double.POSITIVE_INFINITY
+            val a = if (accel != null && t-accel.timestamp.toEpochMilliseconds() in 0L..1000L)
+                norm(accel.accelX,accel.accelY,accel.accelZ) else Double.POSITIVE_INFINITY
+            val r = if (gyro != null && t-gyro.timestamp.toEpochMilliseconds() in -100L..1000L)
+                norm(gyro.gyroX,gyro.gyroY,gyro.gyroZ) else Double.POSITIVE_INFINITY
+            val start = stillnessMotionWindowMs ?: t.also { stillnessMotionWindowMs = it }
+            stillnessMaxAccel = maxOf(stillnessMaxAccel,a)
+            stillnessMaxRotation = maxOf(stillnessMaxRotation,r)
+            if (t-start>=1000) {
+                val wall = kotlinx.datetime.Clock.System.now().toEpochMilliseconds()
+                stillnessDecision = if (wall-t in -1000L..3000L)
+                    manualFinishEvidence.observeMotion(stillnessMaxAccel,stillnessMaxRotation,now)
+                    else manualFinishEvidence.observeMotion(Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY,now)
+                stillnessMotionWindowMs = null
+                stillnessMaxAccel = 0.0; stillnessMaxRotation = 0.0
+                if (lastStillnessDiagnosticMs==Long.MIN_VALUE || t-lastStillnessDiagnosticMs>=60_000) {
+                    Log.d("TelemetryTrip","[MANUAL_STILLNESS] ${manualFinishEvidence.stationaryDiagnostic}")
+                    lastStillnessDiagnosticMs = t
+                }
+            }
+        }
 
         com.alex.android_telemetry.telemetry.analytics.OperationalUsage.tick(current.sessionId, now, latestLocation, latestNetworkState, latestDeviceState)
         val imu = mergeImu(latestAccel, latestGyro)
@@ -910,6 +950,7 @@ class TelemetryOrchestrator(
         runtimeStateStore.save(updated)
 
         flushIfNeededForState(current = current, now = now)
+        current.sessionId?.let { sid -> stillnessDecision?.let { sid to it } }
     }
 
     private suspend fun updateRuntimeLocationState(fix: LocationFix) {
@@ -926,7 +967,7 @@ class TelemetryOrchestrator(
 
     private fun updateDistance(fix: LocationFix) {
         val previous = latestLocation ?: return
-        val segmentMeters = haversineMeters(previous.lat, previous.lon, fix.lat, fix.lon)
+        val segmentMeters = ConfirmedGPSDistance.segmentMeters(previous, fix)
         val updated = state.value.copy(distanceM = state.value.distanceM + segmentMeters)
         mutableState.value = updated
     }

@@ -85,6 +85,7 @@ class TelemetryBatchDtoMapper {
     private fun mapFrame(frame: TelemetryFrame): TelemetrySampleDto {
         return TelemetrySampleDto(
             t = frame.timestamp.toIsoString(),
+            gpsFixTs = frame.location?.timestamp?.toIsoString(),
             lat = NumericSanitizer.sanitizeDouble(frame.location?.lat),
             lon = NumericSanitizer.sanitizeDouble(frame.location?.lon),
             hAcc = NumericSanitizer.sanitizeDouble(frame.location?.horizontalAccuracyM),
