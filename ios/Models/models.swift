@@ -132,6 +132,7 @@ struct PedometerBatch: Codable {
 
 struct TelemetrySample: Codable {
     let t: String
+    let gps_fix_ts: String?
     let lat: Double?
     let lon: Double?
     let hAcc: Double?
@@ -156,7 +157,7 @@ struct TelemetrySample: Codable {
     let a_vert_g: Double?
 
     enum CodingKeys: String, CodingKey {
-        case t, lat, lon, course, accel, rotation, attitude
+        case t, lat, lon, course, accel, rotation, attitude, gps_fix_ts
         case hAcc = "h_acc"
         case vAcc = "v_acc"
         case speed_m_s
@@ -183,9 +184,11 @@ struct TelemetrySample: Codable {
         attitude: Attitude?,
         a_long_g: Double?,
         a_lat_g: Double?,
-        a_vert_g: Double?
+        a_vert_g: Double?,
+        gps_fix_ts: String? = nil
     ) {
         self.t = t
+        self.gps_fix_ts = gps_fix_ts
         self.lat = lat
         self.lon = lon
         self.hAcc = hAcc
@@ -207,6 +210,7 @@ struct TelemetrySample: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
 
         t = try c.decode(String.self, forKey: .t)
+        gps_fix_ts = try c.decodeIfPresent(String.self, forKey: .gps_fix_ts)
         lat = try c.decodeIfPresent(Double.self, forKey: .lat)
         lon = try c.decodeIfPresent(Double.self, forKey: .lon)
         hAcc = try c.decodeIfPresent(Double.self, forKey: .hAcc)
@@ -233,6 +237,7 @@ struct TelemetrySample: Codable {
         var c = encoder.container(keyedBy: CodingKeys.self)
 
         try c.encode(t, forKey: .t)
+        try c.encodeIfPresent(gps_fix_ts, forKey: .gps_fix_ts)
         try c.encodeIfPresent(lat, forKey: .lat)
         try c.encodeIfPresent(lon, forKey: .lon)
         try c.encodeIfPresent(hAcc, forKey: .hAcc)

@@ -153,20 +153,50 @@ final class TripEndReasonTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var evidence = ManualFinishEvidence()
         evidence.observeActivity(.stationary, highConfidence: true, observed: start)
-        func fix(_ seconds: Double, speed: Double = 0, latitude: Double = 52) -> CLLocation {
-            CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: 4),
-                       altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5,
-                       course: 0, courseAccuracy: 1, speed: speed, speedAccuracy: 0.3,
-                       timestamp: start.addingTimeInterval(seconds))
+        for seconds in 0..<3600 {
+            let at = start.addingTimeInterval(Double(seconds))
+            let fix = CLLocation(coordinate: .init(latitude: 52, longitude: 4), altitude: 0,
+                                 horizontalAccuracy: 5, verticalAccuracy: 5, course: -1,
+                                 courseAccuracy: -1, speed: -1, speedAccuracy: -1, timestamp: at)
+            XCTAssertNil(evidence.observeFix(fix, now: at))
+            XCTAssertNil(evidence.observeMotion(accelerationG: 0.003, rotationRad: 0.003, now: at))
         }
-        for seconds in stride(from: 0.0, to: 3600.0, by: 10) {
-            XCTAssertNil(evidence.observeFix(fix(seconds), now: start.addingTimeInterval(seconds)))
-        }
-        XCTAssertEqual(evidence.observeFix(fix(3600), now: start.addingTimeInterval(3600))?.activity, .stationary)
+        XCTAssertEqual(evidence.observeMotion(accelerationG: 0.003, rotationRad: 0.003,
+            now: start.addingTimeInterval(3600))?.activity, .stationary)
         evidence = ManualFinishEvidence()
         evidence.observeActivity(.stationary, highConfidence: true, observed: start)
-        XCTAssertNil(evidence.observeFix(fix(0), now: start))
-        XCTAssertNil(evidence.observeFix(fix(3600), now: start.addingTimeInterval(3600)))
+        XCTAssertNil(evidence.observeMotion(accelerationG: 0.001, rotationRad: 0.001, now: start))
+        XCTAssertNil(evidence.observeMotion(accelerationG: 0.001, rotationRad: 0.001,
+            now: start.addingTimeInterval(3600)))
+    }
+
+    func testManualStillnessRequiresPositiveEvidenceAndVetoesVehicleMotion() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var unknown = ManualFinishEvidence()
+        for seconds in 0...3700 {
+            XCTAssertNil(unknown.observeMotion(accelerationG: 0.002, rotationRad: 0.002,
+                now: start.addingTimeInterval(Double(seconds))))
+        }
+        var driving = ManualFinishEvidence()
+        driving.observeActivity(.stationary, highConfidence: true, observed: start)
+        for seconds in 0...3700 {
+            let at = start.addingTimeInterval(Double(seconds))
+            if seconds == 100 { driving.observeActivity(nil, highConfidence: true, observed: at, automotive: true) }
+            XCTAssertNil(driving.observeMotion(accelerationG: 0.002, rotationRad: 0.002, now: at))
+        }
+    }
+
+    func testConfirmedDistanceRejectsDriftAndInvalidSpeed() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func fix(_ sec: Double, _ latitude: Double, _ speed: Double) -> CLLocation {
+            CLLocation(coordinate: .init(latitude: latitude, longitude: 4), altitude: 0,
+                horizontalAccuracy: 3, verticalAccuracy: 5, course: 0, courseAccuracy: 1,
+                speed: speed, speedAccuracy: 0.3, timestamp: start.addingTimeInterval(sec))
+        }
+        XCTAssertEqual(ConfirmedGPSDistance.segmentMeters(fix(0,52,-1), fix(1,52.0001,-1)), 0)
+        XCTAssertEqual(ConfirmedGPSDistance.segmentMeters(fix(0,52,0), fix(1,52.0001,0)), 0)
+        XCTAssertGreaterThan(ConfirmedGPSDistance.segmentMeters(fix(0,52,11), fix(1,52.0001,11)), 10)
+        XCTAssertEqual(ConfirmedGPSDistance.segmentMeters(fix(0,52,11), fix(1,52.01,11)), 0)
     }
 
     func testManualFinishWalkingThreeMinutesAndVehicleOrUnknownReset() {

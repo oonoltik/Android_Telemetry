@@ -2059,8 +2059,7 @@ private extension ContentView {
             return "\(Int(round(score))) / 100"
         }
 
-        if let report = tripReport {
-            let score = report.score_v2 ?? report.trip_score
+        if let score = tripReport?.score_v2 {
             return "\(Int(round(score))) / 100"
         }
 

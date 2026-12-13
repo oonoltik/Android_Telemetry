@@ -1117,6 +1117,12 @@ if self.debugPrintsEnabled {
     
     // Manual trip auto-finish (only when trackingMode != "auto")
     private let manualAutoFinish = ManualTripAutoFinish()
+    // Owned by the serial device-motion callback, reset on session change.
+    private var stillnessMotionSession = ""
+    private var stillnessWindowStart: Date?
+    private var stillnessMaxAccel = 0.0
+    private var stillnessMaxRotation = 0.0
+
     private var manualFinishDecision: ManualFinishEvidence.Decision?
     
     // Очередь для CoreMotion (20 Гц не на main)
@@ -2640,6 +2646,7 @@ if self.debugPrintsEnabled {
 
         var result: [String: Any] = [
             "window_sec": windowSec,
+            "movement_filter_version": 1,
             "dominant_last_120s": dominant,
             "best_confidence_last_120s": activityBestConfidence,
             "stationary_share_last_120s": shares["stationary"] ?? 0,
@@ -2656,6 +2663,8 @@ if self.debugPrintsEnabled {
             result["manual_finish_activity"] = decision.activity.rawValue
             if decision.activity != .stationary {
                 result["non_driving_tail_started_at"] = isoFormatter.string(from: decision.since)
+            } else {
+                result["stationary_started_at"] = isoFormatter.string(from: decision.since)
             }
         }
         return result
@@ -3148,6 +3157,25 @@ if self.debugPrintsEnabled {
         let att = motion.attitude
         let grav = motion.gravity
 
+        if isCollectingNow && trackingMode == "single_trip" && (-0.1...1).contains(sensorLag) {
+            let session = currentSessionId
+            if stillnessMotionSession != session {
+                stillnessMotionSession = session; stillnessWindowStart = nil
+                stillnessMaxAccel = 0; stillnessMaxRotation = 0
+            }
+            if stillnessWindowStart == nil { stillnessWindowStart = eventDate }
+            stillnessMaxAccel = max(stillnessMaxAccel, sqrt(accel.x*accel.x + accel.y*accel.y + accel.z*accel.z))
+            stillnessMaxRotation = max(stillnessMaxRotation, sqrt(rot.x*rot.x + rot.y*rot.y + rot.z*rot.z))
+            if let start = stillnessWindowStart, eventDate.timeIntervalSince(start) >= 1 {
+                let a = stillnessMaxAccel, r = stillnessMaxRotation
+                stillnessWindowStart = nil; stillnessMaxAccel = 0; stillnessMaxRotation = 0
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCollectingNow, self.currentSessionId == session else { return }
+                    self.manualAutoFinish.observeMotion(accelerationG: a, rotationRad: r, at: eventDate)
+                }
+            }
+        }
+
         let now = Date()
         let tISO = isoFormatter.string(from: now)
 
@@ -3394,7 +3422,8 @@ if self.debugPrintsEnabled {
                 attitude: Attitude(yaw: att.yaw, pitch: att.pitch, roll: att.roll),
                 a_long_g: safeALongToSend,
                 a_lat_g: safeALatToSend,
-                a_vert_g: safeAVertToSend
+                a_vert_g: safeAVertToSend,
+                gps_fix_ts: gpsOK ? loc.map { self.isoFormatter.string(from: $0.timestamp) } : nil
             )
 
             self.sampleBuffer.append(sample)
@@ -5159,7 +5188,7 @@ extension SensorManager: CLLocationManagerDelegate {
             self.lastKnownLocation = loc
             
             if let prev = self.lastDistanceLoc {
-                let d = loc.distance(from: prev) // meters
+                let d = ConfirmedGPSDistance.segmentMeters(prev, loc)
                 if d > 0 {
                     DispatchQueue.main.async {
                         self.currentTripDistanceKm += d / 1000.0
@@ -5169,9 +5198,8 @@ extension SensorManager: CLLocationManagerDelegate {
             self.lastDistanceLoc = loc
 
 
-            if loc.speed >= 0 {
-                self.lastKnownSpeedMS = loc.speed
-            }
+            // Do not retain the last moving speed when the current fix has no speed.
+            self.lastKnownSpeedMS = loc.speed.isFinite && loc.speed >= 0 ? loc.speed : nil
 
             // course не зависит от speed — он может быть валиден отдельно
             if loc.course >= 0 {

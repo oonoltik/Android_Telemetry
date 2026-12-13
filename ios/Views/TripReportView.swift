@@ -191,46 +191,53 @@ struct TripReportView: View {
                 }
                 
 
-                Text("\(Int(round(primaryScore))) / 100")
-                    .font(.system(size: 54, weight: .bold, design: .rounded))
-                    .foregroundStyle(accent)
-                    .monospacedDigit()
-                    .padding(.top, 8)
-                    .frame(maxWidth: .infinity, alignment: .center)   
-                    .multilineTextAlignment(.center)
+                if let primaryScore {
+                    Text("\(Int(round(primaryScore))) / 100")
+                        .font(.system(size: 54, weight: .bold, design: .rounded))
+                        .foregroundStyle(accent)
+                        .monospacedDigit()
+                        .padding(.top, 8)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .multilineTextAlignment(.center)
                 
 
-                // Public Alpha additive fields
-                if let mode = currentReport.driving_mode, !mode.isEmpty {
-                    Text(drivingModeText)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, -4)
-                }
-
-                ProgressView(value: max(0, min(1, primaryScore / 100.0)))
-                    .tint(accent)
-                    .progressViewStyle(.linear)
-                    .scaleEffect(x: 1, y: 2.2, anchor: .center)
-                    .padding(.horizontal, 10)
-
-                HStack {
-                    HStack(spacing: 10) {
-                        Image(systemName: "car.fill")
-                            .foregroundStyle(accent)
-                        Text(verdictText(for: primaryScore))
-                            .font(.system(size: 26, weight: .bold))
-                            .foregroundStyle(accent)
+                    // Public Alpha additive fields
+                    if let mode = currentReport.driving_mode, !mode.isEmpty {
+                        Text(drivingModeText)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, -4)
                     }
 
-                    Spacer()
+                    ProgressView(value: max(0, min(1, primaryScore / 100.0)))
+                        .tint(accent)
+                        .progressViewStyle(.linear)
+                        .scaleEffect(x: 1, y: 2.2, anchor: .center)
+                        .padding(.horizontal, 10)
 
-                    Text(verdictRightHint(for: primaryScore))
-                        .font(.subheadline)
+                    HStack {
+                        HStack(spacing: 10) {
+                            Image(systemName: "car.fill")
+                                .foregroundStyle(accent)
+                            Text(verdictText(for: primaryScore))
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundStyle(accent)
+                        }
+
+                        Spacer()
+
+                        Text(verdictRightHint(for: primaryScore))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 4)
+                } else {
+                    Text(t(.archiveNoScore))
+                        .font(.title2.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .padding(.vertical, 12)
                 }
-                .padding(.horizontal, 6)
-                .padding(.bottom, 4)
             }
             
             Divider()
@@ -511,8 +518,8 @@ private extension TripReportView {
 private extension TripReportView {
     
     // Public Alpha additive fields
-    var primaryScore: Double {
-        currentReport.score_v2 ?? currentReport.trip_score
+    var primaryScore: Double? {
+        currentReport.score_v2
     }
 
     // Public Alpha additive fields
@@ -602,12 +609,12 @@ private extension TripReportView {
 
 
     var betterThanPrevLine: String? {
-        guard let p = currentReport.better_than_prev_pct else { return nil }
+        guard currentReport.score_v2 != nil, let p = currentReport.better_than_prev_pct else { return nil }
         return "\(t(.betterThanPrevTripsPrefix)) \(Int(round(p)))% \(t(.betterThanPrevTripsSuffix))"
     }
 
     var betterThanAllLine: String? {
-        guard let p = currentReport.better_than_all_pct else { return nil }
+        guard currentReport.score_v2 != nil, let p = currentReport.better_than_all_pct else { return nil }
         return "\(t(.betterThanAllTripsPrefix)) \(Int(round(p)))% \(t(.betterThanAllTripsSuffix))"
     }
 
@@ -680,7 +687,7 @@ private struct TripReportDetailsView: View {
     }
     // Public Alpha additive fields
     private var primaryScore: String {
-        let value = report.score_v2 ?? report.trip_score
+        guard let value = report.score_v2 else { return t(.archiveNoScore) }
         return String(format: "%.1f", value)
     }
 
@@ -717,7 +724,7 @@ private struct TripReportDetailsView: View {
                     KVRow(t(.drivingLoad), value: drivingLoadText)
                     KVRow(t(.drivingMode), value: drivingModeText)
 
-                    if FeatureFlags.isDeveloperBuild {
+                    if FeatureFlags.isDeveloperBuild && report.score_v2 != nil {
                         if let s2 = report.trip_score_exposure {
                             KVRow(t(.exposureScore), value: String(format: "%.1f", s2))
                             if let p = report.trip_preset {
