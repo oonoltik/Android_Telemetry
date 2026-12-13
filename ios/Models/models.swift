@@ -46,6 +46,7 @@ struct TelemetryBatch: Codable {
     let heading: HeadingBatch?
     let activity_context: ActivityContextBatch?
     let screen_interaction_context: ScreenInteractionContextBatch?
+    var activity_scoring_policy_version: Int? = nil
 
 }
 
@@ -79,6 +80,25 @@ struct GlassGameBatch: Codable {
 
 
 // MARK: - Motion activity aggregation (per batch)
+
+struct ActivityWindowSummary {
+    let shares: [String: Double]
+    let dominant: String
+
+    init(durations: [String: Double]) {
+        let keys = ["stationary", "walking", "running", "cycling", "automotive", "unknown"]
+        let sanitized = Dictionary(uniqueKeysWithValues: keys.map { key in
+            let value = durations[key] ?? 0
+            return (key, value.isFinite ? max(0,value) : 0)
+        })
+        let total = sanitized.values.reduce(0,+)
+        shares = Dictionary(uniqueKeysWithValues: keys.map { key in
+            (key, total > 0 ? (sanitized[key] ?? 0)/total : (key == "unknown" ? 1 : 0))
+        })
+        let values = shares
+        dominant = keys.sorted().max { (values[$0] ?? 0) < (values[$1] ?? 0) } ?? "unknown"
+    }
+}
 
 struct MotionActivityBatch: Codable {
     /// Dominant activity for the batch (automotive / cycling / walking / running / stationary / unknown)
@@ -133,6 +153,7 @@ struct PedometerBatch: Codable {
 struct TelemetrySample: Codable {
     let t: String
     let gps_fix_ts: String?
+    let driving_eligible: Bool?
     let lat: Double?
     let lon: Double?
     let hAcc: Double?
@@ -157,7 +178,7 @@ struct TelemetrySample: Codable {
     let a_vert_g: Double?
 
     enum CodingKeys: String, CodingKey {
-        case t, lat, lon, course, accel, rotation, attitude, gps_fix_ts
+        case t, lat, lon, course, accel, rotation, attitude, gps_fix_ts, driving_eligible
         case hAcc = "h_acc"
         case vAcc = "v_acc"
         case speed_m_s
@@ -185,10 +206,12 @@ struct TelemetrySample: Codable {
         a_long_g: Double?,
         a_lat_g: Double?,
         a_vert_g: Double?,
-        gps_fix_ts: String? = nil
+        gps_fix_ts: String? = nil,
+        driving_eligible: Bool? = nil
     ) {
         self.t = t
         self.gps_fix_ts = gps_fix_ts
+        self.driving_eligible = driving_eligible
         self.lat = lat
         self.lon = lon
         self.hAcc = hAcc
@@ -211,6 +234,7 @@ struct TelemetrySample: Codable {
 
         t = try c.decode(String.self, forKey: .t)
         gps_fix_ts = try c.decodeIfPresent(String.self, forKey: .gps_fix_ts)
+        driving_eligible = try c.decodeIfPresent(Bool.self, forKey: .driving_eligible)
         lat = try c.decodeIfPresent(Double.self, forKey: .lat)
         lon = try c.decodeIfPresent(Double.self, forKey: .lon)
         hAcc = try c.decodeIfPresent(Double.self, forKey: .hAcc)
@@ -238,6 +262,7 @@ struct TelemetrySample: Codable {
 
         try c.encode(t, forKey: .t)
         try c.encodeIfPresent(gps_fix_ts, forKey: .gps_fix_ts)
+        try c.encodeIfPresent(driving_eligible, forKey: .driving_eligible)
         try c.encodeIfPresent(lat, forKey: .lat)
         try c.encodeIfPresent(lon, forKey: .lon)
         try c.encodeIfPresent(hAcc, forKey: .hAcc)

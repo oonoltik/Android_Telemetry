@@ -100,6 +100,84 @@ final class TripEndReasonTests: XCTestCase {
         XCTAssertFalse(evidence.canConfirm(now: start.addingTimeInterval(10)))
     }
 
+    func testActivityWindowSummaryPreservesWalkingAndAutomotiveShares() {
+        let mixed = ActivityWindowSummary(durations: ["walking": 12, "automotive": 3])
+        XCTAssertEqual(mixed.dominant, "walking")
+        XCTAssertEqual(mixed.shares["walking"] ?? -1, 0.8, accuracy: 0.00001)
+        XCTAssertEqual(mixed.shares["automotive"] ?? -1, 0.2, accuracy: 0.00001)
+        XCTAssertEqual(mixed.shares["unknown"], 0)
+        XCTAssertEqual(ActivityWindowSummary(durations: ["automotive": 15]).dominant, "automotive")
+        XCTAssertEqual(ActivityWindowSummary(durations: [:]).dominant, "unknown")
+    }
+
+    func testPedestrianExitThirtySecondsForAllThreeActivities() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        for kind in ["walking","running","cycling"] {
+            var evidence = AutoTripPedestrianExitEvidence()
+            evidence.observe(kind: kind, high: true, now: 100, wall: start,
+                             age: 0, tripAge: 100, contradictoryMotion: false)
+            XCTAssertNil(evidence.confirmed(now: 129, contradictoryMotion: false))
+            XCTAssertEqual(evidence.confirmed(now: 130, contradictoryMotion: false), start)
+            XCTAssertNil(evidence.confirmed(now: 130, contradictoryMotion: true))
+            XCTAssertNil(evidence.confirmed(now: 161, contradictoryMotion: false))
+        }
+    }
+
+    func testPedestrianExitNeverCreditsUnknownAndResetsOnVehicle() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var evidence = AutoTripPedestrianExitEvidence()
+        evidence.observe(kind: nil, high: false, now: 0, wall: start,
+                         age: 0, tripAge: 100, contradictoryMotion: false)
+        XCTAssertNil(evidence.confirmed(now: 100, contradictoryMotion: false))
+        evidence.observe(kind: "walking", high: true, now: 100, wall: start,
+                         age: 0, tripAge: 100, contradictoryMotion: false)
+        evidence.observe(kind: nil, high: false, now: 120, wall: start.addingTimeInterval(20),
+                         age: 0, tripAge: 120, contradictoryMotion: false)
+        XCTAssertNil(evidence.confirmed(now: 125, contradictoryMotion: false))
+        evidence.observe(kind: "walking", high: true, now: 125, wall: start.addingTimeInterval(25),
+                         age: 0, tripAge: 125, contradictoryMotion: false)
+        XCTAssertNil(evidence.confirmed(now: 134, contradictoryMotion: false))
+        XCTAssertEqual(evidence.confirmed(now: 135, contradictoryMotion: false), start)
+        evidence.observe(kind: "automotive", high: true, now: 136, wall: start.addingTimeInterval(36),
+                         age: 0, tripAge: 136, contradictoryMotion: false)
+        XCTAssertNil(evidence.confirmed(now: 200, contradictoryMotion: false))
+    }
+
+    func testPedestrianExitLongUnknownAndLowConfidenceCannotConfirm() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var evidence = AutoTripPedestrianExitEvidence()
+        evidence.observe(kind: "walking", high: false, now: 0, wall: start,
+                         age: 0, tripAge: 100, contradictoryMotion: false)
+        XCTAssertNil(evidence.confirmed(now: 35, contradictoryMotion: false))
+        evidence.observe(kind: nil, high: false, now: 35, wall: start.addingTimeInterval(35),
+                         age: 0, tripAge: 135, contradictoryMotion: false)
+        evidence.observe(kind: "walking", high: true, now: 50, wall: start.addingTimeInterval(50),
+                         age: 0, tripAge: 150, contradictoryMotion: false)
+        XCTAssertNil(evidence.confirmed(now: 79, contradictoryMotion: false))
+        XCTAssertEqual(evidence.confirmed(now: 80, contradictoryMotion: false), start.addingTimeInterval(50))
+    }
+
+    func testWalkingSpeedVetoDoesNotTreatRunningOrCyclingAsCar() {
+        var gps = DayMonitoringManager.GPSStopEvidence()
+        gps.observe(now: 10, speed: 5, hAcc: 4, speedAccuracy: 0.3, age: 0)
+        XCTAssertTrue(gps.contradictsPedestrian(kind: "walking", now: 10))
+        XCTAssertFalse(gps.contradictsPedestrian(kind: "running", now: 10))
+        XCTAssertFalse(gps.contradictsPedestrian(kind: "cycling", now: 10))
+        gps.observe(now: 11, speed: 22, hAcc: 4, speedAccuracy: 0.3, age: 0)
+        XCTAssertTrue(gps.contradictsPedestrian(kind: "cycling", now: 11))
+    }
+
+    func testDrivingEventEligibilityRequiresAutomotiveAndFreshGps() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let fix = startGateFix(start, seconds: 0, meters: 0, speed: 12)
+        XCTAssertTrue(DrivingEventEligibility.permits(automotive: true, location: fix, now: start))
+        XCTAssertFalse(DrivingEventEligibility.permits(automotive: false, location: fix, now: start))
+        XCTAssertFalse(DrivingEventEligibility.permits(automotive: true, location: nil, now: start))
+        XCTAssertFalse(DrivingEventEligibility.permits(automotive: true, location: fix, now: start.addingTimeInterval(6)))
+        XCTAssertFalse(DrivingEventEligibility.permits(automotive: true,
+            location: startGateFix(start, seconds: 0, meters: 0, speed: 0), now: start))
+    }
+
     func testAutomaticStartRejectsStaleConfirmationAfterSuspension() {
         XCTAssertFalse(AutoTripActivityTiming.canConfirmStart(now: 179, since: 10, observedAt: 10))
         XCTAssertTrue(AutoTripActivityTiming.canConfirmStart(now: 179, since: 10, observedAt: 178))

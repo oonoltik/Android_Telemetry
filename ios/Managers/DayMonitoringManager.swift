@@ -74,6 +74,65 @@ struct AutoTripGPSStartEvidence {
     }
 }
 
+enum DrivingEventEligibility {
+    static func permits(automotive: Bool, location: CLLocation?, now: Date) -> Bool {
+        guard automotive, let location,
+              (-1...5).contains(now.timeIntervalSince(location.timestamp)),
+              location.horizontalAccuracy.isFinite, (0...50).contains(location.horizontalAccuracy),
+              location.speedAccuracy.isFinite, (0...3).contains(location.speedAccuracy),
+              location.speed.isFinite, location.speed >= 0.8, location.speed <= 70 else { return false }
+        return true
+    }
+}
+
+/// A reliable pedestrian episode is distinct from a stationary traffic stop.
+/// An unknown episode pauses confirmation; only positive evidence earns time.
+struct AutoTripPedestrianExitEvidence {
+    private(set) var kind: String?
+    private(set) var startedAt: Date?
+    private var accrued: TimeInterval = 0
+    private var positiveSince: TimeInterval?
+    private var observedAt: TimeInterval?
+    private var gapSince: TimeInterval?
+    private var strong = false
+
+    mutating func observe(kind newKind: String?, high: Bool, now: TimeInterval,
+                          wall: Date, age: TimeInterval, tripAge: TimeInterval,
+                          contradictoryMotion: Bool) {
+        if contradictoryMotion || newKind == "automotive" || newKind == "stationary" {
+            self = AutoTripPedestrianExitEvidence()
+            return
+        }
+        guard let newKind, ["walking","running","cycling"].contains(newKind) else {
+            if let since = positiveSince {
+                accrued += max(0, now - since)
+                positiveSince = nil
+                gapSince = now
+            }
+            if let gapSince, now-gapSince > 10 { self = AutoTripPedestrianExitEvidence() }
+            return
+        }
+        if let gapSince, now-gapSince > 10 { self = AutoTripPedestrianExitEvidence() }
+        if kind == nil {
+            let credit = age.isFinite && (0...60).contains(age) ? max(0,min(age,tripAge,30)) : 0
+            startedAt = wall.addingTimeInterval(-credit)
+            accrued = credit
+        }
+        if positiveSince == nil { positiveSince = now }
+        kind = newKind
+        strong = strong || high
+        observedAt = now
+        gapSince = nil
+    }
+
+    func confirmed(now: TimeInterval, contradictoryMotion: Bool) -> Date? {
+        guard !contradictoryMotion, strong, let positiveSince, let observedAt,
+              now >= observedAt, now-observedAt <= 60,
+              accrued + max(0, now-positiveSince) >= 30 else { return nil }
+        return startedAt
+    }
+}
+
 @MainActor
 final class DayMonitoringManager: ObservableObject {
     static let shared = DayMonitoringManager(sensorManager: SensorManager.shared)
@@ -94,6 +153,9 @@ final class DayMonitoringManager: ObservableObject {
     private let manualStopFenceKey = "auto_monitoring_manual_stop_fence_v1"
     private var lastReadiness: String?
     private var gpsStopEvidence = GPSStopEvidence()
+    private var pedestrianExit = AutoTripPedestrianExitEvidence()
+    private var autoTripStartedUptime: TimeInterval?
+
     private var gpsStartEvidence = AutoTripGPSStartEvidence()
     private var gpsProbeStartedUptime: TimeInterval?
     private var gpsProbeEndedUptime: TimeInterval?
@@ -194,6 +256,7 @@ final class DayMonitoringManager: ObservableObject {
         private var since: TimeInterval?
         private var last: TimeInterval?
         private var speed: Double?
+        private var accuracy: Double?
 
         mutating func observe(now: TimeInterval, speed: Double, hAcc: Double,
                               speedAccuracy: Double, age: TimeInterval) {
@@ -208,6 +271,7 @@ final class DayMonitoringManager: ObservableObject {
             }
             self.last = now
             self.speed = speed
+            self.accuracy = speedAccuracy
             if speed <= 1 {
                 if since == nil { since = now }
             } else {
@@ -218,6 +282,12 @@ final class DayMonitoringManager: ObservableObject {
         func stationaryFor(now: TimeInterval) -> TimeInterval {
             guard let since, let last, now >= last, now - last <= 10 else { return 0 }
             return max(0, last - since)
+        }
+
+        func contradictsPedestrian(kind: String?, now: TimeInterval) -> Bool {
+            guard let last, let speed, let accuracy, now >= last, now-last <= 10 else { return false }
+            let limit: Double = kind == "cycling" ? 15 : (kind == "running" ? 7 : 3.5)
+            return speed - 2*accuracy > limit
         }
 
         func movingRecently(now: TimeInterval) -> Bool {
@@ -608,6 +678,26 @@ final class DayMonitoringManager: ObservableObject {
         }
         lastActivityStartDate = activity.startDate
         lastActivityText = formatActivity(activity)
+        if ownsActiveTrip {
+            let now = ProcessInfo.processInfo.systemUptime
+            let wall = Date()
+            let kind: String? = activity.automotive ? "automotive"
+                : activity.confidence == .low ? nil
+                : activity.walking ? "walking" : activity.running ? "running"
+                : activity.cycling ? "cycling" : activity.stationary ? "stationary" : nil
+            if kind == "stationary",
+               let cutoff = pedestrianExit.confirmed(now: now,
+                    contradictoryMotion: gpsStopEvidence.contradictsPedestrian(kind: pedestrianExit.kind, now: now)),
+               let previousKind = pedestrianExit.kind {
+                stopTripAuto(reason: "auto_stop", pedestrianCutoff: cutoff, pedestrianKind: previousKind)
+                return
+            }
+            pedestrianExit.observe(kind: kind, high: activity.confidence == .high, now: now,
+                wall: wall, age: wall.timeIntervalSince(activity.startDate),
+                tripAge: max(0, now - (autoTripStartedUptime ?? now)),
+                contradictoryMotion: gpsStopEvidence.contradictsPedestrian(kind: kind ?? pedestrianExit.kind, now: now))
+        }
+
         let contradictoryStart = activity.stationary || activity.walking || activity.running || activity.cycling || activity.unknown
         let automotive = activity.automotive && (state == .inTrip || (activity.confidence != .low && !contradictoryStart))
         if state == .idle && !automotive { cancelGPSStartProbe(reason: "non_vehicle_activity") }
@@ -682,6 +772,14 @@ final class DayMonitoringManager: ObservableObject {
                 startTripAuto()
             }
         } else if state == .inTrip && ownsActiveTrip {
+            let contradictory = gpsStopEvidence.contradictsPedestrian(kind: pedestrianExit.kind, now: now)
+            if contradictory { pedestrianExit = AutoTripPedestrianExitEvidence() }
+            if let cutoff = pedestrianExit.confirmed(now: now, contradictoryMotion: contradictory),
+               let kind = pedestrianExit.kind {
+                FileLogger.shared.log("[AUTO_TRIP] pedestrian_exit activity=\(kind) confirmed30s")
+                stopTripAuto(reason: "auto_stop", pedestrianCutoff: cutoff, pedestrianKind: kind)
+                return
+            }
             if gpsStopEvidence.movingRecently(now: now) {
                 if lastAutomotive == false { nonAutomotiveUptime = now }
                 return
@@ -719,12 +817,14 @@ final class DayMonitoringManager: ObservableObject {
         sensorManager.startCollecting()
         guard sensorManager.isCollectingNow else { return }
         autoTripSessionId = sensorManager.currentSessionId
+        autoTripStartedUptime = ProcessInfo.processInfo.systemUptime
+        pedestrianExit = AutoTripPedestrianExitEvidence()
         gpsStopEvidence = GPSStopEvidence()
         state = .inTrip
         FileLogger.shared.log("[AUTO_TRIP] started confirmation_sec=\(automotiveUptime.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0)")
     }
 
-    private func stopTripAuto(reason: String) {
+    private func stopTripAuto(reason: String, pedestrianCutoff: Date? = nil, pedestrianKind: String? = nil) {
         guard !finishing, let ownedSessionId = autoTripSessionId else { return }
         guard sensorManager.currentSessionId == ownedSessionId,
               sensorManager.isCollectingNow, !sensorManager.isTripTransitioning else {
@@ -740,7 +840,16 @@ final class DayMonitoringManager: ObservableObject {
         let endedAt = ISO8601DateFormatter().string(from: Date())
         let metrics = sensorManager.makeClientTripMetricsForFinish(durationSec: duration)
         let context = sensorManager.makeDeviceContextPayload()
-        let tail = sensorManager.makeTailActivityContext(windowSec: 120.0)
+        var tail = sensorManager.makeTailActivityContext(windowSec: 120.0)
+        if let pedestrianCutoff, let pedestrianKind, reason == "auto_stop" {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            tail["auto_finish_activity"] = pedestrianKind
+            tail["auto_finish_policy_version"] = 1
+            tail["non_driving_tail_started_at"] = formatter.string(from: pedestrianCutoff)
+        }
+        pedestrianExit = AutoTripPedestrianExitEvidence()
+        autoTripStartedUptime = nil
 
         var backgroundTask = UIBackgroundTaskIdentifier.invalid
         let endBackgroundTask = {

@@ -1905,14 +1905,13 @@ if self.debugPrintsEnabled {
             
         }
 
-        // 6) Старт сенсоров/таймеров (как у вас)
+        // Reset the activity state before the first telemetry frame.
+        startActivityUpdates()
         wantsWaterRate = false
         ensureMotionRunning()
         startBatchTimer()
 
-
         // 7) Optional блоки (как у вас)
-        startActivityUpdates()
         startPedometerUpdates()
         startAltimeterUpdates()
         startNetworkMonitor()
@@ -2441,6 +2440,15 @@ if self.debugPrintsEnabled {
     private var activityLastUpdateAt: Date?
     private var activityDurationsSec: [String: Double] = [:]
     private var activityBestConfidence: String = "low"
+    private var activityCurrentConfidence: String = "low"
+    private struct ActivitySpan {
+        let start: Date
+        let end: Date
+        let kind: String
+        let confidence: String
+    }
+    private var recentActivitySpans: [ActivitySpan] = []
+
     private var nonAutomotiveSince: Date?
     private var activityWindowStartedAt: Date?
 
@@ -2530,15 +2538,19 @@ if self.debugPrintsEnabled {
 
 
     private func startActivityUpdates() {
+        movementStateQueue.sync {
+            let now = Date()
+            activityCurrentType = "unknown"
+            activityCurrentConfidence = "low"
+            activityLastUpdateAt = now
+            activityDurationsSec = [:]
+            activityBestConfidence = "low"
+            nonAutomotiveSince = nil
+            activityWindowStartedAt = now
+            recentActivitySpans = []
+        }
+
         guard CMMotionActivityManager.isActivityAvailable() else { return }
-
-        activityCurrentType = "unknown"
-        activityLastUpdateAt = nil
-        activityDurationsSec = [:]
-        activityBestConfidence = "low"
-        nonAutomotiveSince = nil
-        activityWindowStartedAt = Date()
-
         activityQueue.name = "SensorManager.activityQueue"
         activityQueue.qualityOfService = .utility
 
@@ -2553,60 +2565,43 @@ if self.debugPrintsEnabled {
         activityManager.stopActivityUpdates()
     }
 
+    // All activity accumulators and the current state are owned by one queue.
+    private func accrueActivity(to now: Date) {
+        if let last = activityLastUpdateAt, now > last {
+            let dt = now.timeIntervalSince(last)
+            activityDurationsSec[activityCurrentType, default: 0] += dt
+            activityBestConfidence = maxConfidence(activityBestConfidence, activityCurrentConfidence)
+            recentActivitySpans.append(ActivitySpan(start: last, end: now, kind: activityCurrentType,
+                                                    confidence: activityCurrentConfidence))
+        }
+        activityLastUpdateAt = now
+        let cutoff = now.addingTimeInterval(-120)
+        recentActivitySpans.removeAll { $0.end <= cutoff }
+    }
+
     private func handleActivityUpdate(_ activity: CMMotionActivity) {
-        let now = Date()
         let newType = mapActivityType(activity)
         let newConf = mapConfidence(activity.confidence)
-
+        let observedAt = Date()
         movementStateQueue.async {
-            if let lastAt = self.activityLastUpdateAt {
-                let dt = max(0, now.timeIntervalSince(lastAt))
-                self.activityDurationsSec[self.activityCurrentType, default: 0] += dt
-            }
-
-            self.activityLastUpdateAt = now
+            let now = max(observedAt, self.activityLastUpdateAt ?? observedAt)
+            self.accrueActivity(to: now)
             self.activityCurrentType = newType
-            self.activityBestConfidence = self.maxConfidence(self.activityBestConfidence, newConf)
-        }
-        
-        if activityCurrentType == "automotive" {
-            nonAutomotiveSince = nil
-        } else {
-            if nonAutomotiveSince == nil {
-                nonAutomotiveSince = now
+            self.activityCurrentConfidence = newConf
+            if newType == "automotive" || newType == "unknown" || newConf == "low" {
+                self.nonAutomotiveSince = nil
+            } else if self.nonAutomotiveSince == nil {
+                self.nonAutomotiveSince = now
             }
         }
     }
-    
-    private func normalizedActivityShares() -> [String: Double] {
-        let total = activityDurationsSec.values.reduce(0, +)
-        guard total > 0 else {
-            return [
-                "stationary": 0,
-                "walking": 0,
-                "running": 0,
-                "cycling": 0,
-                "automotive": 0,
-                "unknown": 1
-            ]
-        }
 
-        func share(_ key: String) -> Double {
-            (activityDurationsSec[key] ?? 0) / total
-        }
-
-        return [
-            "stationary": share("stationary"),
-            "walking": share("walking"),
-            "running": share("running"),
-            "cycling": share("cycling"),
-            "automotive": share("automotive"),
-            "unknown": share("unknown")
-        ]
+    private func normalizedActivityShares(_ durations: [String: Double]) -> [String: Double] {
+        ActivityWindowSummary(durations: durations).shares
     }
 
     private func dominantActivity(from shares: [String: Double]) -> String {
-        shares.max(by: { $0.value < $1.value })?.key ?? "unknown"
+        ActivityWindowSummary(durations: shares).dominant
     }
 
     private func currentNonAutomotiveStreakSec(now: Date = Date()) -> Double {
@@ -2614,11 +2609,9 @@ if self.debugPrintsEnabled {
         return max(0, now.timeIntervalSince(since))
     }
 
-    func makeBatchActivityContext() -> ActivityContextBatch {
-        let now = Date()
-        let shares = normalizedActivityShares()
-        let dominant = dominantActivity(from: shares)
-
+    // Called only on movementStateQueue, before the one per-batch reset.
+    private func makeBatchActivityContext(now: Date, dominant: String) -> ActivityContextBatch {
+        let shares = normalizedActivityShares(activityDurationsSec)
         return ActivityContextBatch(
             dominant: dominant,
             best_confidence: activityBestConfidence,
@@ -2634,7 +2627,16 @@ if self.debugPrintsEnabled {
             window_ended_at: isoFormatter.string(from: now)
         )
     }
-    
+
+    // Positive automotive evidence plus a usable moving fix. This deliberately
+    // withholds driver penalties during ambiguous motion or missing GPS.
+    private func permitsDrivingEvents(location: CLLocation?, now: Date) -> Bool {
+        let automotive = movementStateQueue.sync {
+            activityCurrentType == "automotive" && activityCurrentConfidence != "low"
+        }
+        return DrivingEventEligibility.permits(automotive: automotive, location: location, now: now)
+    }
+
     func makeBatchScreenInteractionContext() -> ScreenInteractionContextBatch {
         let now = Date()
         let windowStart = screenInteractionWindowStartedAt ?? now
@@ -2658,22 +2660,38 @@ if self.debugPrintsEnabled {
 
     func makeTailActivityContext(windowSec: Double = 120.0, speedGuardResetCount: Int = 0, includeManualDecision: Bool = false) -> [String: Any] {
         let now = Date()
-        let shares = normalizedActivityShares()
+        let snapshot = movementStateQueue.sync { () -> ([String: Double], String, Double, Bool) in
+            self.accrueActivity(to: now)
+            var durations: [String: Double] = [:]
+            var confidence = "low"
+            let cutoff = now.addingTimeInterval(-min(120, max(0, windowSec)))
+            for span in recentActivitySpans {
+                let seconds = max(0, span.end.timeIntervalSince(max(span.start, cutoff)))
+                if seconds > 0 {
+                    durations[span.kind, default: 0] += seconds
+                    confidence = maxConfidence(confidence, span.confidence)
+                }
+            }
+            return (normalizedActivityShares(durations), confidence,
+                    currentNonAutomotiveStreakSec(now: now), activityCurrentType == "automotive")
+        }
+        let shares = snapshot.0
         let dominant = dominantActivity(from: shares)
 
         var result: [String: Any] = [
             "window_sec": windowSec,
             "movement_filter_version": 1,
+            "activity_scoring_policy_version": 1,
             "dominant_last_120s": dominant,
-            "best_confidence_last_120s": activityBestConfidence,
+            "best_confidence_last_120s": snapshot.1,
             "stationary_share_last_120s": shares["stationary"] ?? 0,
             "walking_share_last_120s": shares["walking"] ?? 0,
             "running_share_last_120s": shares["running"] ?? 0,
             "cycling_share_last_120s": shares["cycling"] ?? 0,
             "automotive_share_last_120s": shares["automotive"] ?? 0,
             "unknown_share_last_120s": shares["unknown"] ?? 0,
-            "non_automotive_streak_at_finish_sec": currentNonAutomotiveStreakSec(now: now),
-            "is_automotive_at_finish": activityCurrentType == "automotive",
+            "non_automotive_streak_at_finish_sec": snapshot.2,
+            "is_automotive_at_finish": snapshot.3,
             "speed_guard_reset_count_last_120s": speedGuardResetCount
         ]
         if includeManualDecision, let decision = manualFinishDecision {
@@ -2687,10 +2705,6 @@ if self.debugPrintsEnabled {
         return result
     }
 
-    func resetBatchActivityWindow() {
-        activityDurationsSec = [:]
-        activityWindowStartedAt = Date()
-    }
     
     func resetBatchScreenInteractionWindow() {
         screenInteractionCountInBatch = 0
@@ -2699,6 +2713,7 @@ if self.debugPrintsEnabled {
     }
 
     private func mapActivityType(_ a: CMMotionActivity) -> String {
+        if a.automotive && (a.walking || a.running || a.cycling || a.unknown) { return "unknown" }
         if a.automotive { return "automotive" }
         if a.cycling { return "cycling" }
         if a.running { return "running" }
@@ -2758,30 +2773,26 @@ if self.debugPrintsEnabled {
     }
 
     // Snapshot + reset per-batch (only if your TelemetryBatch supports these fields)
-    private func snapshotMovementHintsForBatch() -> (MotionActivityBatch?, PedometerBatch?) {
+    private func snapshotMovementHintsForBatch() -> (MotionActivityBatch?, PedometerBatch?, ActivityContextBatch?) {
         let now = Date()
 
         var motion: MotionActivityBatch? = nil
         var pedo: PedometerBatch? = nil
+        var context: ActivityContextBatch? = nil
 
         movementStateQueue.sync {
-            if let lastAt = self.activityLastUpdateAt {
-                let dt = max(0, now.timeIntervalSince(lastAt))
-                self.activityDurationsSec[self.activityCurrentType, default: 0] += dt
-            }
-            self.activityLastUpdateAt = now
-
-            if !self.activityDurationsSec.isEmpty {
-                let dominant = self.activityDurationsSec.max(by: { $0.value < $1.value })?.key
-                motion = MotionActivityBatch(
-                    dominant: dominant,
-                    confidence: self.activityBestConfidence,
-                    durations_sec: self.activityDurationsSec
-                )
-            }
-
+            let snapshotAt = max(now, self.activityLastUpdateAt ?? now)
+            self.accrueActivity(to: snapshotAt)
+            let dominant = self.dominantActivity(from: self.normalizedActivityShares(self.activityDurationsSec))
+            motion = MotionActivityBatch(
+                dominant: dominant,
+                confidence: self.activityBestConfidence,
+                durations_sec: self.activityDurationsSec
+            )
+            context = self.makeBatchActivityContext(now: snapshotAt, dominant: dominant)
             self.activityDurationsSec = [:]
-            self.activityBestConfidence = "low"
+            self.activityBestConfidence = self.activityCurrentConfidence
+            self.activityWindowStartedAt = snapshotAt
 
             let curSteps = self.pedometerTotalSteps
             let curDist = self.pedometerTotalDistanceM
@@ -2819,7 +2830,7 @@ if self.debugPrintsEnabled {
             if curDist != nil { self.pedometerBaselineDistanceM = curDist }
         }
 
-        return (motion, pedo)
+        return (motion, pedo, context)
     }
 
     // MARK: - UI network error helper
@@ -3424,6 +3435,7 @@ if self.debugPrintsEnabled {
             let safeHAcc = NumericSanitizer.metricOptional(loc?.horizontalAccuracy)
             let safeVAcc = NumericSanitizer.metricOptional(loc?.verticalAccuracy)
 
+            let drivingEligible = self.permitsDrivingEvents(location: loc, now: now)
             let sample = TelemetrySample(
                 t: tISO,
                 lat: loc?.coordinate.latitude,
@@ -3440,7 +3452,8 @@ if self.debugPrintsEnabled {
                 a_long_g: safeALongToSend,
                 a_lat_g: safeALatToSend,
                 a_vert_g: safeAVertToSend,
-                gps_fix_ts: gpsOK ? loc.map { self.isoFormatter.string(from: $0.timestamp) } : nil
+                gps_fix_ts: gpsOK ? loc.map { self.isoFormatter.string(from: $0.timestamp) } : nil,
+                driving_eligible: drivingEligible
             )
 
             self.sampleBuffer.append(sample)
@@ -3466,7 +3479,8 @@ if self.debugPrintsEnabled {
             }
 
             // suppression for EVENTS only
-            let suppress2 = suppressEventsOnly || (now < self.suppressEventsUntil)
+            let suppress2 = !drivingEligible || suppressEventsOnly || (now < self.suppressEventsUntil)
+            if suppress2 { vertBuffer.removeAll(keepingCapacity: true) }
 
             // --- V2 per-tick gating flags ---
             var firedV2AccelThisTick = false
@@ -4972,11 +4986,10 @@ if self.debugPrintsEnabled {
             self.sampleBuffer.removeAll()
             self.eventsBuffer.removeAll()
 
-            let (motionActivity, pedo) = self.snapshotMovementHintsForBatch()
+            let (motionActivity, pedo, activityContext) = self.snapshotMovementHintsForBatch()
             let (alt, dev, net, head) = self.snapshotBatchContext()
 
             let seq = Int(self.batchSeq)
-            let activityContext = self.makeBatchActivityContext()
             let screenInteractionContext = self.makeBatchScreenInteractionContext()
             
             let batch = TelemetryBatch(
@@ -5011,6 +5024,7 @@ if self.debugPrintsEnabled {
                 activity_context: activityContext,
                 
                 screen_interaction_context: screenInteractionContext,
+                activity_scoring_policy_version: 1
             )
             print("[BUFFER_QUEUE] enter \(Date())")
 
@@ -5026,7 +5040,6 @@ if self.debugPrintsEnabled {
                 if case .failure(let err) = result {
                     self.pushNetworkError("Upload error: \(err.localizedDescription)")
                 } else {
-                    self.resetBatchActivityWindow()
                     self.resetBatchScreenInteractionWindow()
                 }
             }
