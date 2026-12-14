@@ -265,8 +265,10 @@ interface TelemetryOutboxDao {
     )
       AND session_id IN (:sessionIds)
     ORDER BY
+    CASE WHEN batch_id LIKE 'crash_event_%' THEN 0 ELSE 1 END,
+    created_at_epoch_ms ASC,
     batch_seq ASC,
-    created_at_epoch_ms ASC
+    id ASC
     LIMIT :limit
     """
     )

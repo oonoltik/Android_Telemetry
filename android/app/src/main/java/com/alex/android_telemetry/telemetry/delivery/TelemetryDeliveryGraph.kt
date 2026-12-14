@@ -33,6 +33,9 @@ class TelemetryDeliveryGraph(
 ) {
     companion object {
         private const val DRAIN_SERVER_CHECK_INTERVAL_MS = 2_000L
+        // Graphs are recreated by workers; retain the bounded route preference
+        // across those graphs, not across a process restart.
+        private val ingestRoutePreference = IngestRoutePreference()
 
         fun from(context: Context): TelemetryDeliveryGraph {
             val db = TelemetryDatabase.get(context)
@@ -163,6 +166,7 @@ class TelemetryDeliveryGraph(
             val deliveryApi = FallbackTelemetryDeliveryApi(
                 primary = euApi,
                 fallback = ruApi,
+                routePreference = ingestRoutePreference,
             )
 
             val processor = TelemetryDeliveryProcessor(

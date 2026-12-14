@@ -34,9 +34,10 @@ class OkHttpTelemetryDeliveryApi(
                 }
                 .build()
 
+            val startedAtNs = System.nanoTime()
             Log.d(
                 "TelemetryDelivery",
-                "HTTP POST ${baseUrl.trimEnd('/')}/ingest route=$route tokenPresent=${!token.isNullOrBlank()} payload=${payloadJson.take(4000)}"
+                "HTTP POST /ingest route=$route bytes=${body.contentLength()}"
             )
 
             try {
@@ -45,7 +46,7 @@ class OkHttpTelemetryDeliveryApi(
 
                     Log.d(
                         "TelemetryDelivery",
-                        "HTTP response code=${response.code} route=$route body=${responseBody?.take(300)}"
+                        "HTTP response code=${response.code} route=$route elapsedMs=${(System.nanoTime() - startedAtNs) / 1_000_000L}"
                     )
 
                     if (response.isSuccessful) {
@@ -83,7 +84,7 @@ class OkHttpTelemetryDeliveryApi(
                 if (t is CancellationException) throw t
                 Log.d(
                     "TelemetryDelivery",
-                    "HTTP exception route=$route: ${t::class.java.simpleName}: ${t.message}"
+                    "HTTP exception route=$route type=${t::class.java.simpleName} elapsedMs=${(System.nanoTime() - startedAtNs) / 1_000_000L}"
                 )
 
                 return@withContext TelemetryApiResult.NetworkError(t.message)
