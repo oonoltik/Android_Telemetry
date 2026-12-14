@@ -60,17 +60,17 @@ class DashcamRecordingService : LifecycleService() {
                 val tripSessionId =
                     intent.getStringExtra(EXTRA_TRIP_SESSION_ID)
 
-                startForeground(
-                    NOTIFICATION_ID,
-                    buildRecordingNotification(),
-                )
-
-                startServiceRecording(
-                    cameraType = cameraType,
-                    driverId = driverId,
-                    deviceId = deviceId,
-                    tripSessionId = tripSessionId,
-                )
+                val videoAttemptId = intent.getStringExtra(EXTRA_VIDEO_ATTEMPT_ID)
+                try {
+                    startForeground(NOTIFICATION_ID, buildRecordingNotification())
+                    startServiceRecording(cameraType, driverId, deviceId, tripSessionId, videoAttemptId)
+                } catch (_: Exception) {
+                    UsageAnalytics.record("video_start_failed", video = videoAttemptId, trip = tripSessionId,
+                        camera = cameraType.name.lowercase(), kind = "foreground_service_failed")
+                    DashcamRecordingStateStore.update(DashcamRecordingState(activeCamera = cameraType,
+                        errorMessage = "foreground_service_failed"))
+                    stopSelf()
+                }
             }
 
             ACTION_STOP -> {
@@ -128,6 +128,7 @@ class DashcamRecordingService : LifecycleService() {
         driverId: String?,
         deviceId: String?,
         tripSessionId: String?,
+        videoAttemptId: String?,
     ) {
         if (controller.isRecording()) {
             return
@@ -155,6 +156,7 @@ class DashcamRecordingService : LifecycleService() {
                     sessionId = tripSessionId,
                     driverId = driverId,
                     deviceId = deviceId,
+                    videoAttemptId = videoAttemptId,
                 ) { state ->
                     if (!stopping || state.errorMessage != null) DashcamRecordingStateStore.update(state)
 
@@ -165,7 +167,7 @@ class DashcamRecordingService : LifecycleService() {
                 }
                 } catch (error: Exception) {
                     Log.e("DashcamRecording", "Unable to start selected camera", error)
-                    UsageAnalytics.record("video_start_failed", trip = tripSessionId, camera = cameraType.name.lowercase(), kind = "camera_unavailable")
+                    UsageAnalytics.record("video_start_failed", video = videoAttemptId, trip = tripSessionId, camera = cameraType.name.lowercase(), kind = "camera_unavailable")
                     DashcamRecordingStateStore.update(DashcamRecordingState(activeCamera = cameraType, errorMessage = "camera_unavailable"))
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -226,6 +228,8 @@ class DashcamRecordingService : LifecycleService() {
         private const val EXTRA_TRIP_SESSION_ID =
             "extra_trip_session_id"
 
+        private const val EXTRA_VIDEO_ATTEMPT_ID = "extra_video_attempt_id"
+
         const val ACTION_START =
             "com.alex.android_telemetry.dashcam.START"
 
@@ -238,6 +242,7 @@ class DashcamRecordingService : LifecycleService() {
             driverId: String?,
             deviceId: String?,
             tripSessionId: String?,
+            videoAttemptId: String? = null,
         ) {
             val intent =
                 Intent(
@@ -245,6 +250,7 @@ class DashcamRecordingService : LifecycleService() {
                     DashcamRecordingService::class.java,
                 ).apply {
                     action = ACTION_START
+                    putExtra(EXTRA_VIDEO_ATTEMPT_ID, videoAttemptId)
 
                     putExtra(
                         EXTRA_CAMERA_TYPE,

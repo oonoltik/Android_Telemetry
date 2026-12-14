@@ -265,6 +265,7 @@ class DashcamRecordingController(
         sessionId: String? = null,
         driverId: String? = null,
         deviceId: String? = null,
+        videoAttemptId: String? = null,
         onStateChanged: (DashcamRecordingState) -> Unit,
     ) {
         latestStateCallback = onStateChanged
@@ -274,7 +275,7 @@ class DashcamRecordingController(
             return
         }
 
-        analyticsVideoId = UUID.randomUUID().toString()
+        analyticsVideoId = videoAttemptId ?: UUID.randomUUID().toString()
         analyticsStartedAt = 0L
         analyticsCamera = null
         UsageAnalytics.record("video_start_requested", video = analyticsVideoId, trip = sessionId, camera = currentCameraType.name.lowercase())

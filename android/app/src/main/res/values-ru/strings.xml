@@ -518,4 +518,9 @@
     <string name="permissions_offline_safe_title">Работа без интернета</string>
     <string name="permissions_reboot_safe_title">Восстановление после перезагрузки</string>
     <string name="video_file_size_mb">%1$.1f МБ</string>
+    <string name="driver_video_registration_reason">Чтобы включить видеорегистратор, создайте профиль водителя или войдите в существующий. Driver ID связывает поездки и оценку вождения с вашим профилем, чтобы история была доступна на этом и других устройствах.</string>
+    <string name="home_video_registration_done">Профиль водителя готов</string>
+    <string name="home_video_resume_question">Продолжить и начать запрошенную видеозапись?</string>
+    <string name="home_video_resume_start">Начать запись</string>
+    <string name="home_video_resume_later">Не сейчас</string>
 </resources>

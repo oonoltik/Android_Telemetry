@@ -518,4 +518,9 @@ Move the glass carefully — the water reacts to motion and may spill. The fish 
     <string name="permissions_offline_safe_title">Offline-safe</string>
     <string name="permissions_reboot_safe_title">Reboot-safe</string>
     <string name="video_file_size_mb">%1$.1f MB</string>
+    <string name="driver_video_registration_reason">To start the dashcam, create a driver profile or sign in. Your Driver ID links trips and driving scores to your account so you can view your history on this device or another device.</string>
+    <string name="home_video_registration_done">Driver profile is ready</string>
+    <string name="home_video_resume_question">Would you like to continue and start the requested video recording?</string>
+    <string name="home_video_resume_start">Start recording</string>
+    <string name="home_video_resume_later">Not now</string>
 </resources>

@@ -28,6 +28,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
+import com.alex.android_telemetry.telemetry.analytics.UsageAnalytics
+import java.util.UUID
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Divider
 import androidx.compose.material3.OutlinedButton
@@ -118,6 +121,10 @@ fun TelemetryHomeScreen(
     tripApi: TripApi,
     currentDriverId: String?,
     permissionRefreshGeneration: Int,
+    resumeVideoAttemptId: String? = null,
+    resumeVideoFrontCamera: Boolean = false,
+    onVideoResumeConsumed: () -> Unit = {},
+    onVideoRegistrationRequested: (String, Boolean) -> Unit,
     onStartTrip: () -> Unit,
     onStopTrip: () -> Unit,
     onDayMonitoringChanged: (Boolean) -> Unit,
@@ -252,6 +259,90 @@ fun TelemetryHomeScreen(
 
     val isVideoSaving = dashcamRecordingState.isSaving
     val videoSavingProgressPercent = dashcamRecordingState.savingProgressPercent
+    var videoStartPending by remember { mutableStateOf(false) }
+    var pendingStartAttempt by remember { mutableStateOf<String?>(null) }
+
+    fun startRequestedVideo(attempt: String, front: Boolean) {
+        val camera = if (front) "driver" else "road"
+        val gate = com.alex.android_telemetry.ui.video.VideoStartGate.evaluate(
+            busy = videoStartPending || dashcamRecordingState.isRecording || dashcamRecordingState.isSaving,
+            hasDriver = hasDriver,
+            cameraGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED,
+        )
+        if (gate != com.alex.android_telemetry.ui.video.VideoStartGate.READY) {
+            UsageAnalytics.record("video_start_failed", video = attempt, trip = state.sessionId,
+                camera = camera, kind = gate.reason)
+            when (gate) {
+                com.alex.android_telemetry.ui.video.VideoStartGate.DRIVER_MISSING ->
+                    onVideoRegistrationRequested(attempt, front)
+                com.alex.android_telemetry.ui.video.VideoStartGate.CAMERA_PERMISSION_MISSING ->
+                    android.widget.Toast.makeText(context, R.string.home_camera_permission_message, android.widget.Toast.LENGTH_LONG).show()
+                else -> Unit
+            }
+            return
+        }
+        useFrontCamera = front
+        videoStartPending = true
+        pendingStartAttempt = attempt
+        try {
+            dashcamTripCoordinator.handleVideoStart(isTripActive = isTripActive, startTrip = onStartTrip)
+            videoRecordingSeconds = 0
+            DashcamRecordingService.start(context = context,
+                cameraType = if (front) DashcamCameraType.DRIVER else DashcamCameraType.ROAD,
+                driverId = currentDriverId, deviceId = deviceId, tripSessionId = state.sessionId,
+                videoAttemptId = attempt)
+        } catch (_: Exception) {
+            videoStartPending = false
+            pendingStartAttempt = null
+            UsageAnalytics.record("video_start_failed", video = attempt, trip = state.sessionId,
+                camera = camera, kind = "service_start_failed")
+            android.widget.Toast.makeText(context, R.string.home_camera_unavailable, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
+    LaunchedEffect(dashcamRecordingState.isRecording, dashcamRecordingState.errorMessage) {
+        if (dashcamRecordingState.isRecording || dashcamRecordingState.errorMessage != null) {
+            videoStartPending = false
+            pendingStartAttempt = null
+        }
+    }
+    // A provider that never responds must not permanently lock the start button.
+    LaunchedEffect(pendingStartAttempt) {
+        val attempt = pendingStartAttempt ?: return@LaunchedEffect
+        delay(30000)
+        if (pendingStartAttempt == attempt && !dashcamRecordingState.isRecording) {
+            videoStartPending = false
+            pendingStartAttempt = null
+            UsageAnalytics.record("video_start_failed", video = attempt, camera = if (useFrontCamera) "driver" else "road",
+                kind = "start_timeout")
+            DashcamRecordingService.stop(context)
+        }
+    }
+
+    if (resumeVideoAttemptId != null) {
+        val attempt = resumeVideoAttemptId
+        fun cancelResume() {
+            UsageAnalytics.record("video_start_failed", video = attempt,
+                camera = if (resumeVideoFrontCamera) "driver" else "road", kind = "resume_declined")
+            onVideoResumeConsumed()
+        }
+        AlertDialog(
+            onDismissRequest = { cancelResume() },
+            title = { Text(stringResource(R.string.home_video_registration_done)) },
+            text = { Text(stringResource(R.string.home_video_resume_question)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    onVideoResumeConsumed()
+                    startRequestedVideo(attempt, resumeVideoFrontCamera)
+                }) { Text(stringResource(R.string.home_video_resume_start)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { cancelResume() }) {
+                    Text(stringResource(R.string.home_video_resume_later))
+                }
+            },
+        )
+    }
 
     LaunchedEffect(dashcamRecordingState.isRecording) {
         val wasRecording =
@@ -571,49 +662,18 @@ fun TelemetryHomeScreen(
 
                 dashcamController = dashcamController,
                 onToggleRecording = {
-                    com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("video_mode_requested", trip = state.sessionId, camera = if (useFrontCamera) "driver" else "road", result = if (isVideoRecording) "stop" else "start")
                     if (isVideoRecording) {
+                        UsageAnalytics.record("video_mode_requested", trip = state.sessionId,
+                            camera = if (useFrontCamera) "driver" else "road", result = "stop")
                         DashcamRecordingService.stop(context)
-
-                        dashcamTripCoordinator.handleVideoStop(
-                            stopTrip = onStopTrip,
-                        )
-
+                        dashcamTripCoordinator.handleVideoStop(stopTrip = onStopTrip)
                         isVideoRecording = false
                         videoRecordingSeconds = 0
-                    } else {
-                        if (!hasDriver) {
-                            android.widget.Toast
-                                .makeText(
-                                    context,
-                                    selectDriverFirstMessage,
-                                    android.widget.Toast.LENGTH_SHORT,
-                                )
-                                .show()
-                            return@DashcamBlock
-                        }
-
-
-
-                        dashcamTripCoordinator.handleVideoStart(
-                            isTripActive = isTripActive,
-                            startTrip = onStartTrip,
-                        )
-
-                        videoRecordingSeconds = 0
-
-                        DashcamRecordingService.start(
-                            context = context,
-                            cameraType =
-                                if (useFrontCamera) {
-                                    DashcamCameraType.DRIVER
-                                } else {
-                                    DashcamCameraType.ROAD
-                                },
-                            driverId = currentDriverId,
-                            deviceId = deviceId,
-                            tripSessionId = state.sessionId,
-                        )
+                    } else if (!videoStartPending && !isVideoSaving) {
+                        val attempt = UUID.randomUUID().toString()
+                        UsageAnalytics.record("video_mode_requested", video = attempt, trip = state.sessionId,
+                            camera = if (useFrontCamera) "driver" else "road", result = "start")
+                        startRequestedVideo(attempt, useFrontCamera)
                     }
                 },
                 onTogglePreview = {

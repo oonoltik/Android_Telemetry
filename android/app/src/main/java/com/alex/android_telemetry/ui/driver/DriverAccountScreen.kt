@@ -23,6 +23,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,6 +77,9 @@ fun DriverAccountScreen(
     driverLoginManager: DriverLoginManager,
     accountDeleteManager: AccountDeleteManager,
     telemetryFacade: TelemetryFacade,
+    videoAttemptId: String? = null,
+    videoCamera: String? = null,
+    onSuccess: () -> Unit,
     onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -84,6 +90,28 @@ fun DriverAccountScreen(
     var password by remember { mutableStateOf("") }
     var errorText by remember { mutableStateOf<String?>(null) }
     var deleteStatus by remember { mutableStateOf<String?>(null) }
+    var openedLogged by rememberSaveable { mutableStateOf(false) }
+    var terminal by rememberSaveable { mutableStateOf(false) }
+    val setupKind = if (videoAttemptId != null) "video_setup" else "setup"
+
+    fun setupResult(result: String, kind: String = setupKind) {
+        UsageAnalytics.record("account_auth_result", video = videoAttemptId,
+            camera = videoCamera, kind = kind, result = result)
+    }
+    fun cancelSetup() {
+        if (terminal) return
+        terminal = true
+        setupResult("cancelled")
+        onBack()
+    }
+    LaunchedEffect(Unit) {
+        if (!openedLogged) {
+            UsageAnalytics.record("account_opened", video = videoAttemptId,
+                camera = videoCamera, kind = setupKind)
+            openedLogged = true
+        }
+    }
+    BackHandler { cancelSetup() }
 
     val currentDriverId = driverRepository.getCurrentDriverId().orEmpty()
     val isTripActive = state.telemetryMode != TelemetryMode.IDLE
@@ -98,8 +126,11 @@ fun DriverAccountScreen(
     }
 
     fun handleKnownDevice(knownDriverId: String) {
+        if (terminal) return
         driverRepository.setCurrentDriverId(knownDriverId)
-        onBack()
+        terminal = true
+        setupResult("ok")
+        onSuccess()
     }
 
     fun prepareDriver() {
@@ -111,7 +142,9 @@ fun DriverAccountScreen(
         stage = DriverSetupStage.Working
 
         scope.launch {
-            when (val result = driverPrepareManager.prepare(deviceId = deviceId, driverId = id)) {
+            val result = driverPrepareManager.prepare(deviceId = deviceId, driverId = id)
+            if (terminal) return@launch
+            when (result) {
                 is DriverPrepareResult.Success -> {
                     when (normalizeDriverStatus(result.status)) {
                         "known_device" -> handleKnownDevice(id)
@@ -126,6 +159,7 @@ fun DriverAccountScreen(
                         else -> {
                             stage = DriverSetupStage.EnterId
                             errorText = context.getString(R.string.driver_error_unknown_server_response, result.status)
+                            setupResult("error", "prepare")
                         }
                     }
                 }
@@ -133,6 +167,7 @@ fun DriverAccountScreen(
                 is DriverPrepareResult.Failed -> {
                     stage = DriverSetupStage.EnterId
                     errorText = localizedDriverAuthError(context, result.message)
+                    setupResult("error", "prepare")
                 }
             }
         }
@@ -166,27 +201,33 @@ fun DriverAccountScreen(
                 }
             }
 
-            UsageAnalytics.record("account_auth_result", kind = if (isNew) "register" else "login", result = if (authSuccess) "ok" else "error")
+            if (terminal) return@launch
+            setupResult(if (authSuccess) "ok" else "error", if (isNew) "register" else "login")
             if (!authSuccess) {
                 stage = DriverSetupStage.EnterId
                 return@launch
             }
 
-            when (val check = driverPrepareManager.prepare(deviceId = deviceId, driverId = id)) {
+            val check = driverPrepareManager.prepare(deviceId = deviceId, driverId = id)
+            if (terminal) return@launch
+            when (check) {
                 is DriverPrepareResult.Success -> {
                     when (normalizeDriverStatus(check.status)) {
                         "known_device" -> handleKnownDevice(id)
                         "need_password" -> {
                             stage = DriverSetupStage.NeedPassword(isNew = false)
                             errorText = context.getString(R.string.driver_error_server_still_requires_password)
+                            setupResult("error", "confirmation")
                         }
                         "new_driver" -> {
                             stage = DriverSetupStage.NeedPassword(isNew = true)
                             errorText = context.getString(R.string.driver_error_driver_not_created)
+                            setupResult("error", "confirmation")
                         }
                         else -> {
                             stage = DriverSetupStage.EnterId
                             errorText = context.getString(R.string.driver_error_unknown_server_response, check.status)
+                            setupResult("error", "confirmation")
                         }
                     }
                 }
@@ -194,6 +235,7 @@ fun DriverAccountScreen(
                 is DriverPrepareResult.Failed -> {
                     stage = DriverSetupStage.EnterId
                     errorText = localizedDriverAuthError(context, check.message)
+                    setupResult("error", "confirmation")
                 }
             }
         }
@@ -234,7 +276,7 @@ fun DriverAccountScreen(
             .padding(top = 10.dp, bottom = 28.dp),
     ) {
         DriverNavigationBar(
-            onBack = onBack,
+            onBack = { cancelSetup() },
         )
 
         Spacer(Modifier.height(12.dp))
@@ -244,6 +286,15 @@ fun DriverAccountScreen(
             color = TelemetrySwiftColors.TextPrimary,
             style = TelemetryTypography.LargeTitle,
         )
+
+        if (videoAttemptId != null) {
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = stringResource(R.string.driver_video_registration_reason),
+                color = TelemetrySwiftColors.TextPrimary,
+                style = TelemetryTypography.Body,
+            )
+        }
 
         Spacer(Modifier.height(24.dp))
 

@@ -125,6 +125,10 @@ class MainActivity : ComponentActivity() {
                 var selectedVideoId by rememberSaveable { mutableStateOf<String?>(null) }
 
                 var showDriverAccount by rememberSaveable { mutableStateOf(false) }
+                var videoRegistration by rememberSaveable {
+                    mutableStateOf(com.alex.android_telemetry.ui.video.VideoRegistrationFlow())
+                }
+
                 var showPermissionsBackground by rememberSaveable { mutableStateOf(false) }
                 var showSettingsScreen by rememberSaveable { mutableStateOf(false) }
                 var showDiagnostics by rememberSaveable { mutableStateOf(false) }
@@ -211,7 +215,23 @@ class MainActivity : ComponentActivity() {
                         driverLoginManager = graph.driverLoginManager,
                         accountDeleteManager = graph.accountDeleteManager,
                         telemetryFacade = graph.facade,
-                        onBack = { showDriverAccount = false },
+                        videoAttemptId = videoRegistration.attemptId,
+                        videoCamera = if (videoRegistration.attemptId != null) {
+                            if (videoRegistration.frontCamera) "driver" else "road"
+                        } else null,
+                        onSuccess = {
+                            videoRegistration = videoRegistration.confirm()
+                            showDriverAccount = false
+                        },
+                        onBack = {
+                            videoRegistration.attemptId?.let { attempt ->
+                                UsageAnalytics.record("video_start_failed", video = attempt,
+                                    camera = if (videoRegistration.frontCamera) "driver" else "road",
+                                    kind = "registration_cancelled")
+                            }
+                            videoRegistration = videoRegistration.clear()
+                            showDriverAccount = false
+                        },
                     )
                     return@Android_TelemetryTheme
                 }
@@ -258,7 +278,6 @@ class MainActivity : ComponentActivity() {
                             showSettingsScreen = false
                         },
                         onOpenDriverAccount = {
-                            com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("account_opened")
                             showSettingsScreen = false
                             showDriverAccount = true
                         },
@@ -315,6 +334,13 @@ class MainActivity : ComponentActivity() {
                         tripApi = graph.tripApi,
                         currentDriverId = graph.driverRepository.getCurrentDriverId(),
                         permissionRefreshGeneration = permissionRefreshGeneration,
+                        resumeVideoAttemptId = videoRegistration.resumeAttemptId,
+                        resumeVideoFrontCamera = videoRegistration.frontCamera,
+                        onVideoResumeConsumed = { videoRegistration = videoRegistration.clear() },
+                        onVideoRegistrationRequested = { attempt, front ->
+                            videoRegistration = videoRegistration.begin(attempt, front)
+                            showDriverAccount = true
+                        },
                         onStartTrip = {
                             com.alex.android_telemetry.telemetry.analytics.UsageAnalytics.record("trip_start_requested")
                             Log.d("UI", "HOME START BUTTON CLICKED")
