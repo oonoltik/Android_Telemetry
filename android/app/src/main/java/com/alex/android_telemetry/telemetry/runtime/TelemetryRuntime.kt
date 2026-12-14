@@ -142,11 +142,12 @@ class TelemetryOrchestrator(
     private val stateMachine: LegacyTripStateMachine = LegacyTripStateMachine(),
     private val batchSequenceStore: LegacyBatchSequenceStore,
 ) {
+    private val roadDetector = RoadAnomalyDetector { thresholdResolver.getEffectiveThresholds() }
     private val detectors: List<TelemetryEventDetector> = listOf(
         AccelEventDetector { thresholdResolver.getEffectiveThresholds() },
         BrakeEventDetector { thresholdResolver.getEffectiveThresholds() },
         TurnEventDetector { thresholdResolver.getEffectiveThresholds() },
-        RoadAnomalyDetector { thresholdResolver.getEffectiveThresholds() },
+        roadDetector,
     )
 
     private val mutableState = MutableStateFlow(TripRuntimeState())
@@ -399,6 +400,7 @@ class TelemetryOrchestrator(
         batchSequenceStore.reset()
 
         tripMetricsAccumulator.reset()
+        roadDetector.clearBuffer()
 
         manualFinishEvidence.reset()
         stillnessMotionWindowMs = null
@@ -512,14 +514,30 @@ class TelemetryOrchestrator(
                 ((now.toEpochMilliseconds() - startedAt.toEpochMilliseconds()).coerceAtLeast(0L)) / 1000.0
             }
 
-            val clientMetrics = buildClientTripMetrics(
-                distanceM = state.value.distanceM,
-                accumulator = tripMetricsAccumulator,
-            )
+            // Recover from Room, not the volatile accumulator. The final window
+            // has already been persisted. Read one envelope at a time.
+            val clientMetrics = try { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val durable = DurableTripMetrics(sessionId, deviceId, driverId, expectedBatches)
+                var after = 0L
+                var complete = true
+                while (true) {
+                    val row = outboxRepository.nextRegularForMetrics(sessionId, after) ?: break
+                    after = row.id
+                    if (!durable.add(row.payloadJson, row.batchId, row.batchSeq)) {
+                        complete = false
+                        break
+                    }
+                }
+                if (complete) durable.finish(state.value.distanceM) else null
+            } } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                Log.e("TelemetryTrip","Durable metric reconstruction failed; report without score",e)
+                null
+            }
 
             Log.d(
                 "TelemetryTrip",
-                "FINAL CLIENT METRICS: distanceM=${state.value.distanceM} brake=${clientMetrics.brake.count} accel=${clientMetrics.accel.count} road=${clientMetrics.road.count} turn=${clientMetrics.turn.count}"
+                "FINAL CLIENT METRICS: durableComplete=${clientMetrics != null} distanceM=${state.value.distanceM} brake=${clientMetrics?.brake?.count} accel=${clientMetrics?.accel?.count} road=${clientMetrics?.road?.count} turn=${clientMetrics?.turn?.count}"
             )
 
             Log.d(
@@ -546,6 +564,10 @@ class TelemetryOrchestrator(
                 deviceContext = null,
                 tailActivityContext = kotlinx.serialization.json.buildJsonObject {
                     put("movement_filter_version", kotlinx.serialization.json.JsonPrimitive(1))
+                    put("activity_scoring_policy_version", kotlinx.serialization.json.JsonPrimitive(1))
+                    put("activity_metric_convention", kotlinx.serialization.json.JsonPrimitive("android_fold_combined"))
+                    put("metrics_integrity_version", kotlinx.serialization.json.JsonPrimitive(1))
+                    put("metrics_integrity_status", kotlinx.serialization.json.JsonPrimitive(if(clientMetrics!=null) "durable_complete" else "incomplete"))
                     manualDecision?.let { decision ->
                         put("manual_finish_activity", kotlinx.serialization.json.JsonPrimitive(decision.activity.name.lowercase()))
                         val key = if (decision.activity == ManualFinishEvidence.Activity.STATIONARY)
@@ -805,7 +827,8 @@ class TelemetryOrchestrator(
 
         collectionJob = scope.launch {
             accelerometerSource.samples.onEach { sample ->
-                latestAccel = latestAccel.merge(sample)
+                // Never carry missing/invalid acceleration axes from a previous frame.
+                latestAccel = sample
 
                 // The accelerometer stream is the only canonical TelemetryFrame clock.
                 // Gyro/location callbacks only refresh their latest snapshots.
@@ -912,9 +935,14 @@ class TelemetryOrchestrator(
 
         com.alex.android_telemetry.telemetry.analytics.OperationalUsage.tick(current.sessionId, now, latestLocation, latestNetworkState, latestDeviceState)
         val imu = mergeImu(latestAccel, latestGyro)
-        val motion = motionVectorComputer.compute(imu, latestLocation)
+        val motion = if (latestAccel?.referenceFrameValid == true)
+            motionVectorComputer.compute(imu, latestLocation)
+        else com.alex.android_telemetry.telemetry.domain.model.MotionVector(speedMS=latestLocation?.speedMS)
+        val eligible = AndroidDrivingEligibility.permits(now, latestActivity, latestLocation,
+            latestAccel?.referenceFrameValid == true, motion)
 
-        detectors.forEach { detector ->
+        if (!eligible) roadDetector.clearBuffer()
+        if (eligible) detectors.forEach { detector ->
             detector.detect(motion, now)?.let { event ->
                 batchBuilder.addEvent(event)
 
@@ -934,7 +962,7 @@ class TelemetryOrchestrator(
             deviceState = latestDeviceState,
             networkState = latestNetworkState,
             motionVector = motion,
-        )
+        ).copy(drivingEligible=eligible)
         batchBuilder.addFrame(frame)
 
         DashcamTelemetrySessionSnapshotStore.recordFrame(

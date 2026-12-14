@@ -79,6 +79,7 @@ class TelemetryBatchDtoMapper {
             heading = batch.headingSummary?.let(::mapHeading),
             activityContext = activityContext,
             screenInteractionContext = batch.screenInteractionContextSummary?.let(::mapScreenInteractionContext),
+            activityScoringPolicyVersion = if(batch.frames.isNotEmpty() && batch.frames.all { it.drivingEligible != null }) 1 else null,
         )
     }
 
@@ -86,6 +87,7 @@ class TelemetryBatchDtoMapper {
         return TelemetrySampleDto(
             t = frame.timestamp.toIsoString(),
             gpsFixTs = frame.location?.timestamp?.toIsoString(),
+            drivingEligible = frame.drivingEligible,
             lat = NumericSanitizer.sanitizeDouble(frame.location?.lat),
             lon = NumericSanitizer.sanitizeDouble(frame.location?.lon),
             hAcc = NumericSanitizer.sanitizeDouble(frame.location?.horizontalAccuracyM),

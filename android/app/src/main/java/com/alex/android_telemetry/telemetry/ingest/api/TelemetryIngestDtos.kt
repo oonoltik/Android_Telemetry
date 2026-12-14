@@ -30,6 +30,7 @@ data class TelemetryBatchDto(
     @SerialName("heading") val heading: HeadingBatchDto? = null,
     @SerialName("activity_context") val activityContext: ActivityContextBatchDto? = null,
     @SerialName("screen_interaction_context") val screenInteractionContext: ScreenInteractionContextBatchDto? = null,
+    @SerialName("activity_scoring_policy_version") val activityScoringPolicyVersion: Int? = null,
 )
 
 @Serializable
@@ -50,6 +51,7 @@ data class TelemetrySampleDto(
     @SerialName("a_lat_g") val aLatG: Double? = null,
     @SerialName("a_vert_g") val aVertG: Double? = null,
     @SerialName("gps_fix_ts") val gpsFixTs: String? = null,
+    @SerialName("driving_eligible") val drivingEligible: Boolean? = null,
 )
 
 @Serializable

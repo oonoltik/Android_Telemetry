@@ -192,6 +192,11 @@ interface TelemetryOutboxDao {
         failedStatus: String = TelemetryOutboxStatus.FAILED_AUTH,
     )
 
+    // Includes acknowledged batches: they remain the durable source of metrics.
+    @Query("""SELECT * FROM telemetry_outbox WHERE session_id=:sessionId
+        AND batch_id NOT LIKE 'crash_event_%' AND id>:afterId ORDER BY id LIMIT 1""")
+    suspend fun nextRegularForMetrics(sessionId: String, afterId: Long): TelemetryOutboxEntity?
+
     @Query("SELECT COUNT(*) FROM telemetry_outbox")
     suspend fun countAll(): Int
 

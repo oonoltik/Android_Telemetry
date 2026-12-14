@@ -33,135 +33,92 @@ class AndroidAccelerometerSource(
     private var listener: SensorEventListener? = null
 
     private val rotationMatrix = FloatArray(9)
-    private var hasRotationMatrix = false
+    private var validRotationAtNs: Long? = null
 
     override suspend fun start() {
-        if (listener != null) {
-            Log.d("TelemetryTrip", "AccelerometerSource.start(): already started")
-            return
-        }
-
-        val linearAccelerationSensor =
-            sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
-
-        val rotationVectorSensor =
-            sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-
-        val accelerometerSensor =
-            sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-
-        Log.d(
-            "TelemetryTrip",
-            "AccelerometerSource.start(): linearAcceleration=${linearAccelerationSensor != null} rotationVector=${rotationVectorSensor != null} accelerometer=${accelerometerSensor != null}"
-        )
-
-        val useFallback = linearAccelerationSensor == null || rotationVectorSensor == null
-
-        if (useFallback) {
-            Log.w("TelemetryTrip", "AccelerometerSource: using fallback TYPE_ACCELEROMETER")
-
-            if (accelerometerSensor == null) {
-                Log.w("TelemetryTrip", "AccelerometerSource: no accelerometer available")
-                return
-            }
-        }
+        if (listener != null) return
+        val linear = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        val rotation = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        val raw = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        validRotationAtNs = null
+        var usingRaw = linear == null || rotation == null
+        var flatSince: Long? = null
+        var verticalFrames = 0
+        var lastFallbackAttemptNs: Long? = null
+        var lastValid: Boolean? = null
 
         val sensorListener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
-                when (event.sensor.type) {
-                    Sensor.TYPE_ROTATION_VECTOR -> {
-                        SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-                        hasRotationMatrix = true
-                    }
-
-                    Sensor.TYPE_LINEAR_ACCELERATION -> {
-                        if (!hasRotationMatrix) {
-                            Log.d("TelemetryTrip", "AccelerometerSource.onSensorChanged(): waiting for rotation matrix")
-                            return
-                        }
-
-                        val sample = event.toReferenceFrameSample(
-                            timestampConverter = timestampConverter,
-                            rotationMatrix = rotationMatrix,
-                        )
-
-                        mutableSamples.tryEmit(sample)
-                    }
-
-                    Sensor.TYPE_ACCELEROMETER -> {
-                        val xG = (event.values.getOrNull(0)?.toDouble() ?: 0.0) / GRAVITY_MS2
-                        val yG = (event.values.getOrNull(1)?.toDouble() ?: 0.0) / GRAVITY_MS2
-                        val zG = (event.values.getOrNull(2)?.toDouble() ?: 0.0) / GRAVITY_MS2
-
-                        val sample = ImuSample(
-                            timestamp = timestampConverter.toInstant(event.timestamp),
-                            accelX = NumericSanitizer.metricOptional(xG),
-                            accelY = NumericSanitizer.metricOptional(yG),
-                            accelZ = NumericSanitizer.metricOptional(zG),
-                        )
-
-//                        Log.d("TelemetryTrip", "Accelerometer fallback sample emitted")
-
-                        mutableSamples.tryEmit(sample)
-                    }
+                if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
+                    val ok = runCatching {
+                        SensorManager.getRotationMatrixFromVector(rotationMatrix,event.values)
+                        ReferenceFrameProjection.valid(rotationMatrix)
+                    }.getOrDefault(false)
+                    validRotationAtNs = if(ok) event.timestamp else null
+                    return
                 }
+                val isRaw = event.sensor.type == Sensor.TYPE_ACCELEROMETER
+                if ((!isRaw && event.sensor.type!=Sensor.TYPE_LINEAR_ACCELERATION) || isRaw!=usingRaw) return
+                val rotationAge=validRotationAtNs?.let {event.timestamp-it}
+                val referenceValid=rotationAge!=null && rotationAge in -100_000_000L..2_000_000_000L
+                val projected=if(referenceValid) ReferenceFrameProjection.project(rotationMatrix,event.values,isRaw) else null
+                val valid=projected!=null
+                if(lastValid!=valid) {
+                    Log.i("TelemetryTrip","[IMU_QUALITY] reference_valid=$valid source=${if(isRaw) "raw_gravity_corrected" else "linear"}")
+                    lastValid=valid
+                }
+                if (!isRaw && projected!=null) {
+                    // A sustained, nearly exact horizontal flatline with vertical
+                    // excitation indicates a suspect vendor linear sensor. Switch
+                    // to the independent raw accelerometer with gravity removal.
+                    val flat=kotlin.math.abs(projected.northG)<.0001 && kotlin.math.abs(projected.eastG)<.0001
+                    if(flat) {
+                        val since=flatSince ?: event.timestamp.also { flatSince=it }
+                        if(kotlin.math.abs(projected.upG)>.02) verticalFrames++
+                        if(event.timestamp-since>=30_000_000_000L && verticalFrames>=100 && raw!=null &&
+                            (lastFallbackAttemptNs?.let {event.timestamp-it>=30_000_000_000L} ?: true)) {
+                            lastFallbackAttemptNs=event.timestamp
+                            if(sensorManager.registerListener(this,raw,samplingPeriodUs)) {
+                                usingRaw=true
+                                linear?.let { sensorManager.unregisterListener(this,it) }
+                                Log.w("TelemetryTrip","[IMU_QUALITY] horizontal_flatline switched_to_raw_gravity_corrected")
+                            } else Log.w("TelemetryTrip","[IMU_QUALITY] horizontal_flatline raw_registration_failed")
+                        }
+                    } else {flatSince=null;verticalFrames=0}
+                }
+                // Preserve genuine device axes even if orientation is unavailable.
+                // They cannot enter vehicle projection/penalties in that state.
+                fun rawG(i:Int)=event.values.getOrNull(i)?.toDouble()?.takeIf{it.isFinite()}?.div(GRAVITY_MS2)
+                val sample=ImuSample(
+                    timestamp=timestampConverter.toInstant(event.timestamp),
+                    accelX=NumericSanitizer.metricOptional(projected?.northG ?: rawG(0)),
+                    accelY=NumericSanitizer.metricOptional(projected?.eastG ?: rawG(1)),
+                    accelZ=NumericSanitizer.metricOptional(projected?.upG ?: rawG(2)),
+                    referenceFrameValid=valid,
+                )
+                mutableSamples.tryEmit(sample)
             }
-
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
-
-        if (!useFallback) {
-            sensorManager.registerListener(sensorListener, rotationVectorSensor, samplingPeriodUs)
-            sensorManager.registerListener(sensorListener, linearAccelerationSensor, samplingPeriodUs)
-        } else {
-            sensorManager.registerListener(sensorListener, accelerometerSensor, samplingPeriodUs)
+        val rotationRegistered=rotation!=null && sensorManager.registerListener(sensorListener,rotation,samplingPeriodUs)
+        usingRaw=usingRaw || !rotationRegistered
+        var registered= !usingRaw && linear!=null && sensorManager.registerListener(sensorListener,linear,samplingPeriodUs)
+        if(!registered) {
+            usingRaw=true
+            registered=raw!=null && sensorManager.registerListener(sensorListener,raw,samplingPeriodUs)
         }
-
-        listener = sensorListener
-
-        Log.d("TelemetryTrip", "AccelerometerSource.start(): listeners registered")
+        if(!registered) {
+            sensorManager.unregisterListener(sensorListener)
+            Log.e("TelemetryTrip","[IMU_QUALITY] no_usable_accelerometer")
+            return
+        }
+        listener=sensorListener
+        Log.i("TelemetryTrip","[IMU_QUALITY] started source=${if(usingRaw) "raw" else "linear"} rotation=$rotationRegistered")
     }
 
     override suspend fun stop() {
         listener?.let(sensorManager::unregisterListener)
-        listener = null
-        hasRotationMatrix = false
-    }
-
-    private fun SensorEvent.toReferenceFrameSample(
-        timestampConverter: AndroidSensorTimestampConverter,
-        rotationMatrix: FloatArray,
-    ): ImuSample {
-        val timestamp = timestampConverter.toInstant(this.timestamp)
-
-        val xDevMs2 = values.getOrNull(0)?.toDouble() ?: 0.0
-        val yDevMs2 = values.getOrNull(1)?.toDouble() ?: 0.0
-        val zDevMs2 = values.getOrNull(2)?.toDouble() ?: 0.0
-
-        val eastMs2 =
-            (rotationMatrix[0] * xDevMs2) +
-                    (rotationMatrix[1] * yDevMs2) +
-                    (rotationMatrix[2] * zDevMs2)
-
-        val northMs2 =
-            (rotationMatrix[3] * xDevMs2) +
-                    (rotationMatrix[4] * yDevMs2) +
-                    (rotationMatrix[5] * zDevMs2)
-
-        val upMs2 =
-            (rotationMatrix[6] * xDevMs2) +
-                    (rotationMatrix[7] * yDevMs2) +
-                    (rotationMatrix[8] * zDevMs2)
-
-        val northG = northMs2 / GRAVITY_MS2
-        val eastG = eastMs2 / GRAVITY_MS2
-        val upG = upMs2 / GRAVITY_MS2
-
-        return ImuSample(
-            timestamp = timestamp,
-            accelX = NumericSanitizer.metricOptional(northG),
-            accelY = NumericSanitizer.metricOptional(eastG),
-            accelZ = NumericSanitizer.metricOptional(upG),
-        )
+        listener=null
+        validRotationAtNs=null
     }
 }

@@ -17,6 +17,8 @@ data class ImuSample(
     val yaw: Double? = null,
     val pitch: Double? = null,
     val roll: Double? = null,
+    // True only when the accelerometer was projected through a valid reference frame.
+    val referenceFrameValid: Boolean? = null,
 )
 
 data class LocationFix(
@@ -218,6 +220,7 @@ data class TelemetryFrame(
     val networkState: NetworkStateSnapshot? = null,
     val motionVector: MotionVector? = null,
     val attitude: Attitude? = null,
+    val drivingEligible: Boolean? = null,
 )
 
 data class TelemetryBatch(

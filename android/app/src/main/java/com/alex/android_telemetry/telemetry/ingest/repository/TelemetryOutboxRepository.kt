@@ -210,6 +210,9 @@ class TelemetryOutboxRepository(
     suspend fun countConfirmedRegularForSession(sessionId: String): Int =
         dao.countConfirmedRegularForSession(sessionId)
 
+    suspend fun nextRegularForMetrics(sessionId: String, afterId: Long): TelemetryOutboxEntity? =
+        dao.nextRegularForMetrics(sessionId, afterId)
+
     suspend fun countAll(): Int {
         return dao.countAll()
     }
