@@ -133,6 +133,57 @@ struct AutoTripPedestrianExitEvidence {
     }
 }
 
+/// Shared 80/180s stationary policy. Unknown does not erase quiet evidence;
+/// missing/stale IMU or credible motion never contributes quiet time.
+struct AutoTripStillnessEvidence {
+    private var activity = "unknown"
+    private var observed = -Double.infinity
+    private var stationaryAt = -Double.infinity
+    private var quietSince: TimeInterval?
+    private var lastWindow: TimeInterval?
+    private var positiveStationary = false
+
+    mutating func observeActivity(at: TimeInterval, kind: String?) {
+        guard at.isFinite, at >= observed else { return }
+        observed = at
+        activity = kind ?? "unknown"
+        if ["automotive","walking","running","cycling"].contains(activity) {
+            stationaryAt = -Double.infinity
+            clearQuiet()
+        } else if activity == "stationary" {
+            stationaryAt = at
+        }
+    }
+
+    private mutating func clearQuiet() {
+        quietSince = nil
+        positiveStationary = false
+    }
+
+    mutating func evaluate(now: TimeInterval, accelerationG: Double, rotationRad: Double,
+                           gpsMoving: Bool, gpsStationary: Bool) -> String? {
+        guard now.isFinite, lastWindow.map({ now > $0 }) ?? true else { return nil }
+        if let lastWindow, now-lastWindow > 5 { clearQuiet() }
+        lastWindow = now
+        let freshActivity = (-1...120).contains(now-observed)
+        guard accelerationG.isFinite, rotationRad.isFinite,
+              accelerationG >= 0, rotationRad >= 0,
+              accelerationG <= 0.04, rotationRad <= 0.08,
+              !gpsMoving,
+              !(freshActivity && ["automotive","walking","running","cycling"].contains(activity)) else {
+            if gpsMoving { stationaryAt = -Double.infinity }
+            clearQuiet()
+            return nil
+        }
+        if quietSince == nil { quietSince = now }
+        positiveStationary = positiveStationary || (-1...120).contains(now-stationaryAt) || gpsStationary
+        let elapsed = now-(quietSince ?? now)
+        if positiveStationary && elapsed >= 80 { return "stationary" }
+        if elapsed >= 180 { return "unknown_quiet" }
+        return nil
+    }
+}
+
 @MainActor
 final class DayMonitoringManager: ObservableObject {
     static let shared = DayMonitoringManager(sensorManager: SensorManager.shared)
@@ -153,6 +204,7 @@ final class DayMonitoringManager: ObservableObject {
     private let manualStopFenceKey = "auto_monitoring_manual_stop_fence_v1"
     private var lastReadiness: String?
     private var gpsStopEvidence = GPSStopEvidence()
+    private var fusedStillness = AutoTripStillnessEvidence()
     private var pedestrianExit = AutoTripPedestrianExitEvidence()
     private var autoTripStartedUptime: TimeInterval?
 
@@ -293,6 +345,16 @@ final class DayMonitoringManager: ObservableObject {
         func movingRecently(now: TimeInterval) -> Bool {
             guard let last, let speed, now >= last, now - last <= 10 else { return false }
             return speed > 2
+        }
+
+        func credibleMovingRecently(now: TimeInterval) -> Bool {
+            guard let last, let speed, let accuracy, now >= last, now-last <= 5 else { return false }
+            return speed-2*accuracy > 1.5
+        }
+
+        func reliablyStationaryRecently(now: TimeInterval) -> Bool {
+            guard let last, let speed, now >= last, now-last <= 5 else { return false }
+            return speed <= 1
         }
     }
 
@@ -502,6 +564,28 @@ final class DayMonitoringManager: ObservableObject {
         sensorManager.onMonitoringLocationObservation = { [weak self] location in
             Task { @MainActor in self?.observeMonitoringLocation(location) }
         }
+        sensorManager.onMonitoringMotionObservation = { [weak self] session, a, r, at in
+            self?.observeMonitoringMotion(session: session, accelerationG: a, rotationRad: r, at: at)
+        }
+    }
+
+    private func observeMonitoringMotion(session: String, accelerationG: Double, rotationRad: Double, at: Date) {
+        guard isEnabled, ownsActiveTrip, !finishing,
+              sensorManager.currentSessionId == session,
+              !sensorManager.isTripTransitioning else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let fresh = (-1...3).contains(Date().timeIntervalSince(at))
+        let reason = fusedStillness.evaluate(now: now,
+            accelerationG: fresh ? accelerationG : .infinity,
+            rotationRad: fresh ? rotationRad : .infinity,
+            gpsMoving: gpsStopEvidence.credibleMovingRecently(now: now),
+            gpsStationary: gpsStopEvidence.reliablyStationaryRecently(now: now))
+        if let reason {
+            FileLogger.shared.log("[AUTO_TRIP] fused_stop activity=\(reason)")
+            stopTripAuto(reason: "auto_stop")
+        } else {
+            evaluateActivity()
+        }
     }
 
     private func observeMonitoringLocation(_ location: CLLocation) {
@@ -685,6 +769,7 @@ final class DayMonitoringManager: ObservableObject {
                 : activity.confidence == .low ? nil
                 : activity.walking ? "walking" : activity.running ? "running"
                 : activity.cycling ? "cycling" : activity.stationary ? "stationary" : nil
+            fusedStillness.observeActivity(at: now, kind: kind)
             if kind == "stationary",
                let cutoff = pedestrianExit.confirmed(now: now,
                     contradictoryMotion: gpsStopEvidence.contradictsPedestrian(kind: pedestrianExit.kind, now: now)),
@@ -780,32 +865,8 @@ final class DayMonitoringManager: ObservableObject {
                 stopTripAuto(reason: "auto_stop", pedestrianCutoff: cutoff, pedestrianKind: kind)
                 return
             }
-            if gpsStopEvidence.movingRecently(now: now) {
-                if lastAutomotive == false { nonAutomotiveUptime = now }
-                return
-            }
-            if lastAutomotive == false, let since = nonAutomotiveUptime,
-               now - since >= stopConfirmSec,
-               (lastActivityObservedUptime.map { now - $0 <= 120 } ?? false) ||
-                    gpsStopEvidence.stationaryFor(now: now) >= stopConfirmSec {
-                stopTripAuto(reason: "auto_stop")
-            } else if gpsStopEvidence.stationaryFor(now: now) >= 150,
-                      lastAutomotive != true ||
-                        (lastActivityObservedUptime.map { now - $0 > 120 } ?? true) {
-                // Conservative fallback if the motion classifier remains stale.
-                // Keep the 80s motion-confirmed stop unchanged; use 150s of
-                // observed stationary GPS for this separate fallback.
-                let stoppedAt = Date()
-                manualStopAt = stoppedAt
-                awaitingNonAutomotiveAfterManualStop = false
-                if let data = try? JSONEncoder().encode(
-                    ManualStopFence(stoppedAt: stoppedAt, requiresNonAutomotive: false)) {
-                    UserDefaults.standard.set(data, forKey: manualStopFenceKey)
-                }
-                resetActivityCandidate()
-                FileLogger.shared.log("[AUTO_TRIP] auto_stop reason=stationary_gps_fallback")
-                stopTripAuto(reason: "auto_stop")
-            }
+            // Stillness and unknown decisions are made by the fresh IMU
+            // window callback. GPS absence alone is never a stop decision.
         }
     }
 
@@ -819,6 +880,7 @@ final class DayMonitoringManager: ObservableObject {
         autoTripSessionId = sensorManager.currentSessionId
         autoTripStartedUptime = ProcessInfo.processInfo.systemUptime
         pedestrianExit = AutoTripPedestrianExitEvidence()
+        fusedStillness = AutoTripStillnessEvidence()
         gpsStopEvidence = GPSStopEvidence()
         state = .inTrip
         FileLogger.shared.log("[AUTO_TRIP] started confirmation_sec=\(automotiveUptime.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0)")
@@ -849,6 +911,7 @@ final class DayMonitoringManager: ObservableObject {
             tail["non_driving_tail_started_at"] = formatter.string(from: pedestrianCutoff)
         }
         pedestrianExit = AutoTripPedestrianExitEvidence()
+        fusedStillness = AutoTripStillnessEvidence()
         autoTripStartedUptime = nil
 
         var backgroundTask = UIBackgroundTaskIdentifier.invalid

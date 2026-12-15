@@ -772,6 +772,7 @@ final class SensorManager: NSObject, ObservableObject {
     private var lastLocationFailureUptime: TimeInterval?
     var onIdleLocationWake: ((String) -> Void)?
     var onMonitoringLocationObservation: ((CLLocation) -> Void)?
+    var onMonitoringMotionObservation: ((String, Double, Double, Date) -> Void)?
 
 
 
@@ -3185,7 +3186,7 @@ if self.debugPrintsEnabled {
         let att = motion.attitude
         let grav = motion.gravity
 
-        if isCollectingNow && trackingMode == "single_trip" && (-0.1...1).contains(sensorLag) {
+        if isCollectingNow && (trackingMode == "single_trip" || trackingMode == "day_monitoring") && (-0.1...1).contains(sensorLag) {
             let session = currentSessionId
             if stillnessMotionSession != session {
                 stillnessMotionSession = session; stillnessWindowStart = nil
@@ -3199,7 +3200,11 @@ if self.debugPrintsEnabled {
                 stillnessWindowStart = nil; stillnessMaxAccel = 0; stillnessMaxRotation = 0
                 Task { @MainActor [weak self] in
                     guard let self, self.isCollectingNow, self.currentSessionId == session else { return }
-                    self.manualAutoFinish.observeMotion(accelerationG: a, rotationRad: r, at: eventDate)
+                    if self.trackingMode == "single_trip" {
+                        self.manualAutoFinish.observeMotion(accelerationG: a, rotationRad: r, at: eventDate)
+                    } else if self.trackingMode == "day_monitoring" {
+                        self.onMonitoringMotionObservation?(session, a, r, eventDate)
+                    }
                 }
             }
         }

@@ -3,6 +3,70 @@ import CoreLocation
 @testable import TelemetryApp
 @MainActor
 final class TripEndReasonTests: XCTestCase {
+    func testFusedStationaryUnknownAlternationStopsAt80() {
+        var g = AutoTripStillnessEvidence()
+        g.observeActivity(at: 0, kind: "stationary")
+        for t in 0..<80 {
+            if t % 10 == 0 { g.observeActivity(at: Double(t), kind: t % 20 == 0 ? "stationary" : nil) }
+            XCTAssertNil(g.evaluate(now: Double(t), accelerationG: 0.02, rotationRad: 0.04, gpsMoving: false, gpsStationary: false))
+        }
+        XCTAssertEqual(g.evaluate(now: 80, accelerationG: 0.02, rotationRad: 0.04, gpsMoving: false, gpsStationary: false), "stationary")
+    }
+
+    func testFusedUnknownNeeds180SecondsOfQuietEvidence() {
+        var g = AutoTripStillnessEvidence()
+        for t in 0..<180 {
+            XCTAssertNil(g.evaluate(now: Double(t), accelerationG: 0.02, rotationRad: 0.04, gpsMoving: false, gpsStationary: false))
+        }
+        XCTAssertEqual(g.evaluate(now: 180, accelerationG: 0.02, rotationRad: 0.04, gpsMoving: false, gpsStationary: false), "unknown_quiet")
+    }
+
+    func testFusedGpsLossWhileMovingDoesNotStop() {
+        var g = AutoTripStillnessEvidence()
+        for t in 0...300 {
+            XCTAssertNil(g.evaluate(now: Double(t), accelerationG: 0.12, rotationRad: 0.2, gpsMoving: false, gpsStationary: false))
+        }
+    }
+
+    func testFusedFreshAutomotiveOrGpsMovingVetoesQuiet() {
+        var g = AutoTripStillnessEvidence()
+        for t in 0...300 {
+            if t % 30 == 0 { g.observeActivity(at: Double(t), kind: "automotive") }
+            XCTAssertNil(g.evaluate(now: Double(t), accelerationG: 0.01, rotationRad: 0.01, gpsMoving: false, gpsStationary: false))
+        }
+        g.observeActivity(at: 301, kind: nil)
+        for t in 301...600 {
+            XCTAssertNil(g.evaluate(now: Double(t), accelerationG: 0.01, rotationRad: 0.01, gpsMoving: true, gpsStationary: false))
+        }
+    }
+
+    func testFusedMissingSensorsAndGapResetQuietClock() {
+        var g = AutoTripStillnessEvidence()
+        g.observeActivity(at: 0, kind: "stationary")
+        for t in 0...70 {
+            XCTAssertNil(g.evaluate(now: Double(t), accelerationG: 0.01, rotationRad: 0.01, gpsMoving: false, gpsStationary: false))
+        }
+        XCTAssertNil(g.evaluate(now: 71, accelerationG: .infinity, rotationRad: 0.01, gpsMoving: false, gpsStationary: false))
+        for t in 100..<180 {
+            XCTAssertNil(g.evaluate(now: Double(t), accelerationG: 0.01, rotationRad: 0.01, gpsMoving: false, gpsStationary: false))
+        }
+        XCTAssertEqual(g.evaluate(now: 180, accelerationG: 0.01, rotationRad: 0.01, gpsMoving: false, gpsStationary: false), "stationary")
+    }
+
+    func testFusedResumedMovementResetsAccumulatedTime() {
+        var g = AutoTripStillnessEvidence()
+        g.observeActivity(at: 0, kind: "stationary")
+        for t in 0...70 {
+            XCTAssertNil(g.evaluate(now: Double(t), accelerationG: 0.01, rotationRad: 0.01, gpsMoving: false, gpsStationary: false))
+        }
+        XCTAssertNil(g.evaluate(now: 71, accelerationG: 0.01, rotationRad: 0.01, gpsMoving: true, gpsStationary: false))
+        g.observeActivity(at: 72, kind: "stationary")
+        for t in 72..<152 {
+            XCTAssertNil(g.evaluate(now: Double(t), accelerationG: 0.01, rotationRad: 0.01, gpsMoving: false, gpsStationary: false))
+        }
+        XCTAssertEqual(g.evaluate(now: 152, accelerationG: 0.01, rotationRad: 0.01, gpsMoving: false, gpsStationary: false), "stationary")
+    }
+
     func testFishFieldFitsAvailableSpaceAndKeepsMinimumForScrolling() {
         XCTAssertEqual(FishGameScreenLayout.fieldHeight(viewport: 647, header: 140, footer: 40), 443)
         XCTAssertEqual(FishGameScreenLayout.fieldHeight(viewport: 950, header: 140, footer: 40), 560)
