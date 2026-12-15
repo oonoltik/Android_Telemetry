@@ -15,7 +15,7 @@ class ActivityRecognitionTripGateTest {
         assertEquals(DayMonitoringDecision.AutoStart, evaluate(10, "automotive"))
         assertEquals(DayMonitoringDecision.None, evaluate(20, "walking", true, true))
         assertEquals(DayMonitoringDecision.None, evaluate(99, "walking", true, true))
-        assertEquals(DayMonitoringDecision.AutoStop, evaluate(100, "walking", true, true))
+        assertEquals(DayMonitoringDecision.None, evaluate(100, "walking", true, true))
         gate.reset()
         assertEquals(DayMonitoringDecision.None, evaluate(120, "automotive"))
         assertEquals(DayMonitoringDecision.AutoStart, evaluate(130, "automotive"))
@@ -31,6 +31,6 @@ class ActivityRecognitionTripGateTest {
         assertEquals(DayMonitoringDecision.None, evaluate(70, "automotive", true, true))
         assertEquals(DayMonitoringDecision.None, evaluate(80, "walking", true, true))
         assertEquals(DayMonitoringDecision.None, evaluate(100, "walking", true, true))
-        assertEquals(DayMonitoringDecision.AutoStop, evaluate(160, "walking", true, true))
+        assertEquals(DayMonitoringDecision.None, evaluate(160, "walking", true, true))
     }
 }

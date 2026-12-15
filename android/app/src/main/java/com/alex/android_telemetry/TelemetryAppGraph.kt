@@ -215,6 +215,7 @@ class TelemetryAppGraph private constructor(
                     json = appJson,
                 )
 
+            val telemetryServiceStarter = TelemetryServiceStarter(context)
             val orchestrator = TelemetryOrchestrator(
                 scope = applicationScope,
                 deviceIdProvider = { telemetryDeviceIdProvider.get() },
@@ -265,11 +266,10 @@ class TelemetryAppGraph private constructor(
                 outboxRepository = repository,
                 tripDeliveryStatsStore = tripDeliveryStatsStore,
                 runtimeStateStore = runtimeStateStore,
+                onAutoStopEvidence = { sid, _ -> telemetryServiceStarter.autoStopTrip(FinishReason.AUTO_STOP, sid) },
             )
 
             val facade = TelemetryFacade(orchestrator)
-
-            val telemetryServiceStarter = TelemetryServiceStarter(context)
 
             val dayMonitoringStateStore = DayMonitoringStateStore(context)
 

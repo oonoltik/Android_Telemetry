@@ -47,7 +47,7 @@ class TelemetryForegroundService : Service() {
             TelemetryServiceActions.ACTION_ENABLE_DAY_MONITORING -> handleEnableDayMonitoring()
             TelemetryServiceActions.ACTION_DISABLE_DAY_MONITORING -> handleDisableDayMonitoring()
             TelemetryServiceActions.ACTION_AUTO_START_TRIP -> handleAutoStartTrip()
-            TelemetryServiceActions.ACTION_AUTO_STOP_TRIP -> handleAutoStopTrip(FinishReason.fromIntent(intent.getStringExtra(TelemetryServiceActions.EXTRA_FINISH_REASON)))
+            TelemetryServiceActions.ACTION_AUTO_STOP_TRIP -> handleAutoStopTrip(FinishReason.fromIntent(intent.getStringExtra(TelemetryServiceActions.EXTRA_FINISH_REASON)), intent.getStringExtra(TelemetryServiceActions.EXTRA_EXPECTED_SESSION_ID))
         }
         return START_STICKY
     }
@@ -162,9 +162,12 @@ class TelemetryForegroundService : Service() {
         } else stopSelf()
     }
 
-    private fun handleAutoStopTrip(reason: FinishReason) {
+    private fun handleAutoStopTrip(reason: FinishReason, expectedSessionId: String? = null) {
         serviceScope.launch {
-            if (appGraph.facade.observeState().value.trackingMode != TrackingMode.DAY_MONITORING) {
+            val current = appGraph.facade.observeState().value
+            if (expectedSessionId != null && (current.sessionId != expectedSessionId ||
+                current.telemetryMode != com.alex.android_telemetry.telemetry.domain.model.TelemetryMode.COLLECTING)) return@launch
+            if (current.trackingMode != TrackingMode.DAY_MONITORING) {
                 appGraph.dayMonitoringManager.markTripStoppedFromService()
                 return@launch
             }

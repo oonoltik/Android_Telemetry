@@ -34,6 +34,8 @@ object TelemetryServiceActions {
     const val EXTRA_TRANSPORT_MODE =
         "com.alex.android_telemetry.extra.TRANSPORT_MODE"
 
+    const val EXTRA_EXPECTED_SESSION_ID = "com.alex.android_telemetry.extra.EXPECTED_SESSION_ID"
+
     const val EXTRA_FINISH_REASON =
         "com.alex.android_telemetry.extra.FINISH_REASON"
 }

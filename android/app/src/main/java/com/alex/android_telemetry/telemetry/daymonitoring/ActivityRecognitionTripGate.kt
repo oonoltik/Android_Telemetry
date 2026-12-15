@@ -58,30 +58,10 @@ class ActivityRecognitionTripGate(
             return DayMonitoringDecision.None
         }
 
-        if (!tripWasAutoStarted) {
-            automotiveStreakStartedAt = null
-            nonAutomotiveStreakStartedAt = null
-            return DayMonitoringDecision.None
-        }
-
-        if (isAutomotive) {
-            nonAutomotiveStreakStartedAt = null
-            return DayMonitoringDecision.None
-        }
-
+        // Active automatic trips are finished exclusively by fused evidence
+        // evaluated on the recording clock, not the activity classifier alone.
         automotiveStreakStartedAt = null
-
-        if (nonAutomotiveStreakStartedAt == null) {
-            nonAutomotiveStreakStartedAt = sample.timestamp
-            return DayMonitoringDecision.None
-        }
-
-        val elapsedSec = secondsBetween(nonAutomotiveStreakStartedAt!!, sample.timestamp)
-        if (elapsedSec >= nonAutomotiveStopThresholdSec) {
-            nonAutomotiveStreakStartedAt = null
-            return DayMonitoringDecision.AutoStop
-        }
-
+        nonAutomotiveStreakStartedAt = null
         return DayMonitoringDecision.None
     }
 

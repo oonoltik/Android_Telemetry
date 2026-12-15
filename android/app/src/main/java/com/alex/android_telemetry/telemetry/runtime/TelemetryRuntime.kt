@@ -141,6 +141,7 @@ class TelemetryOrchestrator(
     private val runtimeStateStore: TripRuntimeStateStore,
     private val stateMachine: LegacyTripStateMachine = LegacyTripStateMachine(),
     private val batchSequenceStore: LegacyBatchSequenceStore,
+    private val onAutoStopEvidence: (String, String) -> Unit = { _, _ -> },
 ) {
     private val roadDetector = RoadAnomalyDetector { thresholdResolver.getEffectiveThresholds() }
     private val detectors: List<TelemetryEventDetector> = listOf(
@@ -170,6 +171,8 @@ class TelemetryOrchestrator(
     private var lastCanonicalFrameAtMs: Long? = null
 
     private val manualFinishEvidence = ManualFinishEvidence()
+    private val autoFinishEvidence = AutoFinishEvidence()
+    private var lastAutoStopRequestMs: Long? = null
     private var lastStillnessDiagnosticMs = Long.MIN_VALUE
     private var stillnessMotionWindowMs: Long? = null
     private var stillnessMaxAccel = 0.0
@@ -403,6 +406,8 @@ class TelemetryOrchestrator(
         roadDetector.clearBuffer()
 
         manualFinishEvidence.reset()
+        autoFinishEvidence.reset()
+        lastAutoStopRequestMs = null
         stillnessMotionWindowMs = null
         stillnessMaxAccel = 0.0; stillnessMaxRotation = 0.0
         lastStillnessDiagnosticMs = Long.MIN_VALUE
@@ -473,6 +478,8 @@ class TelemetryOrchestrator(
             if (latest.sessionId != sessionId || latest.telemetryMode == TelemetryMode.FINISHING ||
                 (expectedSessionId != null && latest.sessionId != expectedSessionId)) return
             manualFinishEvidence.reset()
+            autoFinishEvidence.reset()
+            lastAutoStopRequestMs = null
             stateMachine.finish(latest, now).also {
                 mutableState.emit(it)
                 runtimeStateStore.save(it)
@@ -783,6 +790,7 @@ class TelemetryOrchestrator(
             if (state.value.telemetryMode != TelemetryMode.COLLECTING) return
             latestActivity = sample
             if (state.value.trackingMode == TrackingMode.SINGLE_TRIP) manualFinishEvidence.observeActivity(sample)
+            if (state.value.trackingMode == TrackingMode.DAY_MONITORING) autoFinishEvidence.observeActivity(sample)
             batchBuilder.addActivitySample(sample)
             val updated = state.value.copy(lastSampleAt = sample.timestamp)
             mutableState.emit(updated)
@@ -905,7 +913,7 @@ class TelemetryOrchestrator(
         val current = state.value
         if (current.telemetryMode != TelemetryMode.COLLECTING) return@withLock null
         var stillnessDecision: ManualFinishEvidence.Decision? = null
-        if (current.trackingMode == TrackingMode.SINGLE_TRIP) {
+        if (current.trackingMode == TrackingMode.SINGLE_TRIP || current.trackingMode == TrackingMode.DAY_MONITORING) {
             val t = now.toEpochMilliseconds()
             val accel = latestAccel
             val gyro = latestGyro
@@ -921,12 +929,31 @@ class TelemetryOrchestrator(
             stillnessMaxRotation = maxOf(stillnessMaxRotation,r)
             if (t-start>=1000) {
                 val wall = kotlinx.datetime.Clock.System.now().toEpochMilliseconds()
-                stillnessDecision = if (wall-t in -1000L..3000L)
-                    manualFinishEvidence.observeMotion(stillnessMaxAccel,stillnessMaxRotation,now)
-                    else manualFinishEvidence.observeMotion(Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY,now)
+                val fresh = wall-t in -1000L..3000L
+                val av = if (fresh) stillnessMaxAccel else Double.POSITIVE_INFINITY
+                val rv = if (fresh) stillnessMaxRotation else Double.POSITIVE_INFINITY
+                if (current.trackingMode == TrackingMode.SINGLE_TRIP) {
+                    stillnessDecision = manualFinishEvidence.observeMotion(av,rv,now)
+                } else {
+                    val decision = autoFinishEvidence.evaluate(now,av,rv,latestLocation)
+                    val sid = current.sessionId
+                    if (fresh && decision != null && sid != null &&
+                        (lastAutoStopRequestMs?.let { t-it>=10_000 } ?: true)) {
+                        lastAutoStopRequestMs = t
+                        Log.d("TelemetryTrip","[AUTO_FUSED_STOP] activity=$decision sessionId=$sid")
+                        // Request normal service-owned STOP after leaving the
+                        // recording lock; guard against a superseded session.
+                        scope.launch {
+                            if (state.value.sessionId == sid && state.value.telemetryMode == TelemetryMode.COLLECTING) {
+                                runCatching { onAutoStopEvidence(sid,decision) }
+                                    .onFailure { Log.e("TelemetryTrip","Fused STOP request failed",it) }
+                            }
+                        }
+                    }
+                }
                 stillnessMotionWindowMs = null
                 stillnessMaxAccel = 0.0; stillnessMaxRotation = 0.0
-                if (lastStillnessDiagnosticMs==Long.MIN_VALUE || t-lastStillnessDiagnosticMs>=60_000) {
+                if (current.trackingMode == TrackingMode.SINGLE_TRIP && (lastStillnessDiagnosticMs==Long.MIN_VALUE || t-lastStillnessDiagnosticMs>=60_000)) {
                     Log.d("TelemetryTrip","[MANUAL_STILLNESS] ${manualFinishEvidence.stationaryDiagnostic}")
                     lastStillnessDiagnosticMs = t
                 }
