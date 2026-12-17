@@ -30,9 +30,9 @@ class TelemetryDeliveryGraph(
     val processor: TelemetryDeliveryProcessor,
     val tripRepository: TripRepository,
     val tripApi: TripApi,
+    val reconcileRuReceipts: suspend () -> Boolean,
 ) {
     companion object {
-        private const val DRAIN_SERVER_CHECK_INTERVAL_MS = 2_000L
         // Graphs are recreated by workers; retain the bounded route preference
         // across those graphs, not across a process restart.
         private val ingestRoutePreference = IngestRoutePreference()
@@ -99,9 +99,8 @@ class TelemetryDeliveryGraph(
                 pendingStore = pendingTripFinishStore,
                 statsStore = tripDeliveryStatsStore,
                 retryScheduler = finishRetryScheduler,
-                finishImmediately = { sessionId ->
-                    tripRepository.retryPendingFinishForSession(sessionId)
-                },
+                // Never wait for finish HTTP inside the ingest loop.
+                finishImmediately = { null },
             )
 
             val euTripApi = OkHttpTripApi(
@@ -188,11 +187,12 @@ class TelemetryDeliveryGraph(
                             null
                         }
 
-                    val pendingSessions =
-                        pendingTripFinishStore.getAll().map { it.sessionId }
+                    val pendingFinishes = pendingTripFinishStore.getAll()
+                    val pendingSessions = pendingFinishes.map { it.sessionId }
+                    val newestManual = pendingFinishes.filter { it.trackingMode == "single_trip" }
+                        .maxByOrNull { it.createdAt }?.sessionId
 
                     val blockingDrainSessions = mutableSetOf<String>()
-                    val nowMs = System.currentTimeMillis()
 
                     for (item in deliveryDrainPriorityStore.getAll()) {
                         val localPending = repository.countUndeliveredForSession(item.sessionId)
@@ -208,54 +208,18 @@ class TelemetryDeliveryGraph(
                             continue
                         }
 
-                        // Older unresolved reports should not generate rapid API polling.
-                        val checkInterval = if (nowMs - item.createdAtEpochMs > 60_000L) 60_000L else DRAIN_SERVER_CHECK_INTERVAL_MS
-                        val checkDue = nowMs - item.lastServerCheckAtEpochMs >= checkInterval
-
-                        if (!checkDue) {
-                            blockingDrainSessions += item.sessionId
-                            continue
-                        }
-
-                        deliveryDrainPriorityStore.markServerCheck(
-                            sessionId = item.sessionId,
-                            checkedAtEpochMs = nowMs,
-                        )
-
-                        val report = runCatching {
-                            tripApi.fetchTripReport(
-                                deviceId = item.deviceId,
-                                sessionId = item.sessionId,
-                                driverId = item.driverId,
-                            )
-                        }.onFailure { error ->
-                            Log.w(
-                                "TelemetryDelivery",
-                                "drain server catch-up check failed sessionId=${item.sessionId} error=${error.message}",
-                                error,
-                            )
-                        }.getOrNull()
-
-                        val serverBatches = report?.batchesCount ?: -1
-                        val serverCaughtUp =
-                            report != null && serverBatches >= deliveredBatches
-
-                        Log.d(
-                            "TelemetryDelivery",
-                            "drain server catch-up check sessionId=${item.sessionId} localPending=$localPending delivered=$deliveredBatches serverBatches=$serverBatches caughtUp=$serverCaughtUp",
-                        )
-
-                        if (serverCaughtUp) {
-                            deliveryDrainPriorityStore.remove(item.sessionId)
-                        } else {
-                            blockingDrainSessions += item.sessionId
-                        }
+                        // This store is retained only after a validated finish.
+                        // With no local outstanding batches there is no drain work.
+                        deliveryDrainPriorityStore.remove(item.sessionId)
                     }
 
                     val result = buildSet {
                         activeSessionId?.let { add(it) }
-                        addAll(pendingSessions)
-                        addAll(blockingDrainSessions)
+                        newestManual?.let { add(it) }
+                        if (activeSessionId == null && newestManual == null) {
+                            addAll(pendingSessions)
+                            addAll(blockingDrainSessions)
+                        }
                     }
 
                     Log.d(
@@ -273,6 +237,13 @@ class TelemetryDeliveryGraph(
                         sessionId = sessionId,
                         route = route,
                     )
+                    val pending = pendingTripFinishStore.getBySessionId(sessionId)
+                    val expected = pending?.expectedBatchesCount
+                    if (expected != null && expected > 0 &&
+                        repository.countUnconfirmedRegularForSession(sessionId) == 0 &&
+                        repository.countConfirmedRegularForSession(sessionId) >= expected) {
+                        finishRetryScheduler.scheduleImmediate()
+                    }
                 },
             )
 
@@ -280,6 +251,32 @@ class TelemetryDeliveryGraph(
                 processor = processor,
                 tripRepository = tripRepository,
                 tripApi = tripApi,
+                reconcileRuReceipts = {
+                    val now = System.currentTimeMillis()
+                    // EU retains raw batches for seven days. Absence of older raw
+                    // rows can mean retention, not failed delivery; never replay
+                    // an archived trip based on absence alone.
+                    val pending = pendingTripFinishStore.getAll().filter {
+                        val ended = runCatching { kotlinx.datetime.Instant.parse(it.clientEndedAt).toEpochMilliseconds() }.getOrNull()
+                        ended != null && now - ended in 0..(6L * 24 * 60 * 60 * 1000)
+                    }.sortedByDescending { it.createdAt }.map { it.sessionId }.distinct()
+                    val rows = if (pending.isEmpty()) emptyList() else
+                        dao.ruAcceptedForReconciliation(pending.take(500), now - 15_000L, 50)
+                    var requeued = false
+                    if (rows.isNotEmpty()) {
+                        val snapshot = deliveryApi.findReceipts(rows.map { it.payloadJson })
+                        for (row in rows) {
+                            when (snapshot?.state(row.batchId)) {
+                                com.alex.android_telemetry.telemetry.delivery.api.ReceiptState.EU_DURABLE ->
+                                    dao.confirmRuForwarded(row.id, now)
+                                com.alex.android_telemetry.telemetry.delivery.api.ReceiptState.ABSENT_BOTH ->
+                                    if (dao.requeueUnconfirmedRu(row.id, now) > 0) requeued = true
+                                else -> dao.deferRuReceiptCheck(row.id, now)
+                            }
+                        }
+                    }
+                    requeued
+                },
             )
         }
     }

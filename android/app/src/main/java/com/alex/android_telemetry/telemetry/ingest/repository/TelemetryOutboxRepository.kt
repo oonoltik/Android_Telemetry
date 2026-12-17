@@ -213,6 +213,11 @@ class TelemetryOutboxRepository(
     suspend fun nextRegularForMetrics(sessionId: String, afterId: Long): TelemetryOutboxEntity? =
         dao.nextRegularForMetrics(sessionId, afterId)
 
+    suspend fun restoreTransientTerminalFailures(): Int =
+        dao.restoreTransientTerminalFailures(clock.now().toEpochMilliseconds())
+
+    suspend fun countAwaitingDelivery(): Int = dao.countAwaitingDelivery()
+
     suspend fun countAll(): Int {
         return dao.countAll()
     }

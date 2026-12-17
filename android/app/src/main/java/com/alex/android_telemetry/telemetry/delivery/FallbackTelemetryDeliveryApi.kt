@@ -34,6 +34,15 @@ class FallbackTelemetryDeliveryApi(
     private val routePreference: IngestRoutePreference = IngestRoutePreference(),
 ) : TelemetryDeliveryApi {
 
+    override suspend fun findReceipt(payloadJson: String): TelemetryApiResult.Success? =
+        if (routePreference.prefersRu()) fallback.findReceipt(payloadJson) ?: primary.findReceipt(payloadJson)
+        else primary.findReceipt(payloadJson) ?: fallback.findReceipt(payloadJson)
+
+    // RU checks its own queue and the authenticated EU receipts. A direct EU
+    // response alone can confirm presence, but can never prove absence on RU.
+    override suspend fun findReceipts(payloads: List<String>) =
+        fallback.findReceipts(payloads) ?: primary.findReceipts(payloads)
+
     override suspend fun sendBatch(payloadJson: String): TelemetryApiResult {
         if (routePreference.prefersRu()) {
             val result = fallback.sendBatch(payloadJson)
@@ -48,7 +57,7 @@ class FallbackTelemetryDeliveryApi(
                 is TelemetryApiResult.NetworkError -> {
                     routePreference.reset()
                     Log.d("TelemetryDelivery", "Preferred RU network failed, trying EU")
-                    return primary.sendBatch(payloadJson)
+                    return primary.findReceipt(payloadJson) ?: primary.sendBatch(payloadJson)
                 }
             }
         }
@@ -64,7 +73,7 @@ class FallbackTelemetryDeliveryApi(
             }
             is TelemetryApiResult.NetworkError -> {
                 Log.d("TelemetryDelivery", "EU network failed, trying RU")
-                val fallbackResult = fallback.sendBatch(payloadJson)
+                val fallbackResult = fallback.findReceipt(payloadJson) ?: fallback.sendBatch(payloadJson)
                 if (fallbackResult is TelemetryApiResult.Success) {
                     routePreference.confirmedRuFallback()
                 } else {

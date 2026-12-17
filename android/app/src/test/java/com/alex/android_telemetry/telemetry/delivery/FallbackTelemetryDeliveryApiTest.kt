@@ -17,12 +17,39 @@ class FallbackTelemetryDeliveryApiTest {
         val sent = mutableListOf<String>()
         var advance: () -> Unit = {}
         var cancel = false
+        var receipt: TelemetryApiResult.Success? = null
+        override suspend fun findReceipt(payloadJson: String): TelemetryApiResult.Success? = receipt
         override suspend fun sendBatch(payloadJson: String): TelemetryApiResult {
             sent.add(payloadJson)
             advance()
             if (cancel) throw CancellationException("test")
             return response
         }
+    }
+
+    @Test fun lostEuAckIsReconciledBeforeResendingToRu() = runBlocking {
+        val eu = Api(offline)
+        val ru = Api(ruOk).apply { receipt = ruOk.copy(duplicate = true) }
+        val api = FallbackTelemetryDeliveryApi(eu, ru, IngestRoutePreference({ 0 }))
+        assertEquals(ru.receipt, api.sendBatch("immutable-batch"))
+        assertEquals(listOf("immutable-batch"), eu.sent)
+        assertTrue(ru.sent.isEmpty())
+    }
+
+    @Test fun transientFailuresNeverAbandonDurablePayload() {
+        val decider = TelemetryRetryDecider(TelemetryDeliveryPolicy())
+        assertTrue(decider.decide(DeliveryFailure.Network("timeout"), 140) is RetryDecision.Retry)
+        assertTrue(decider.decide(DeliveryFailure.Http(503, null), 140) is RetryDecision.Retry)
+        assertTrue(decider.decide(DeliveryFailure.Http(429, null), 140) is RetryDecision.Retry)
+        assertTrue(decider.decide(DeliveryFailure.Http(409, null), 1) is RetryDecision.FailTerminal)
+    }
+
+    @Test fun receiptStatesDistinguishQueuedCommittedAndUnknown() {
+        val s = com.alex.android_telemetry.telemetry.delivery.api.ReceiptSnapshot(setOf("eu"),setOf("ru"),true)
+        assertEquals(com.alex.android_telemetry.telemetry.delivery.api.ReceiptState.EU_DURABLE,s.state("eu"))
+        assertEquals(com.alex.android_telemetry.telemetry.delivery.api.ReceiptState.RU_QUEUED,s.state("ru"))
+        assertEquals(com.alex.android_telemetry.telemetry.delivery.api.ReceiptState.ABSENT_BOTH,s.state("missing"))
+        assertEquals(com.alex.android_telemetry.telemetry.delivery.api.ReceiptState.UNKNOWN,s.copy(ruChecked=false).state("missing"))
     }
 
     @Test fun healthyEuDoesNotCallRu() = runBlocking {

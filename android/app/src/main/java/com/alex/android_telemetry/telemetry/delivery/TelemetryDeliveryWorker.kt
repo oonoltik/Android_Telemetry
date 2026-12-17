@@ -7,7 +7,7 @@ import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import com.alex.android_telemetry.telemetry.trips.finish.TripFinishReportBus
+import com.alex.android_telemetry.telemetry.trips.finish.FinishRetryScheduler
 
 class TelemetryDeliveryWorker(
     appContext: Context,
@@ -39,7 +39,7 @@ class TelemetryDeliveryWorker(
                             "Worker idle workId=$id loop=$loopIndex deliveredTotal=$deliveredTotal result=$result"
                         )
 
-                        emitPendingFinishReports(graph)
+                        schedulePendingFinishReports(graph)
 
                         android.util.Log.d(
                             "TelemetryWorker",
@@ -55,7 +55,7 @@ class TelemetryDeliveryWorker(
                     }
 
                     is DeliveryRunResult.Blocked -> {
-                        emitPendingFinishReports(graph)
+                        schedulePendingFinishReports(graph)
                         // A single named recheck retries itself rather than spawning a new job.
                         if (TelemetryDeliveryScheduler.DRAIN_RECHECK_TAG in tags) return Result.retry()
                         TelemetryDeliveryScheduler(applicationContext).scheduleDrainRecheck()
@@ -72,7 +72,7 @@ class TelemetryDeliveryWorker(
                 }
             }
 
-            emitPendingFinishReports(graph)
+            schedulePendingFinishReports(graph)
 
             Log.d(
                 "TelemetryDelivery",
@@ -101,15 +101,8 @@ class TelemetryDeliveryWorker(
         }
     }
 
-    private suspend fun emitPendingFinishReports(graph: TelemetryDeliveryGraph) {
-        val reports = graph.tripRepository.retryPendingFinishes()
-        reports.forEach { report ->
-            Log.d(
-                "TelemetryDelivery",
-                "Worker emitting pending finish report sessionId=${report.sessionId}"
-            )
-            TripFinishReportBus.emit(report)
-        }
+    private fun schedulePendingFinishReports(graph: TelemetryDeliveryGraph) {
+        if (graph.tripRepository.hasPendingFinishes()) FinishRetryScheduler(applicationContext).scheduleImmediate()
     }
 
     private companion object {

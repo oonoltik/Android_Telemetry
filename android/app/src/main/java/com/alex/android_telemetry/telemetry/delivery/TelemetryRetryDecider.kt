@@ -16,10 +16,8 @@ class TelemetryRetryDecider(
     private val policy: TelemetryDeliveryPolicy,
 ) {
     fun decide(failure: DeliveryFailure, attemptCount: Int): RetryDecision {
-        if (attemptCount >= policy.maxAttempts) {
-            return RetryDecision.FailTerminal("max attempts reached")
-        }
-
+        // Network errors and temporary HTTP failures never turn durable
+        // samples into terminal failures merely because a retry count elapsed.
         return when (failure) {
             is DeliveryFailure.Network -> RetryDecision.Retry(failure.message ?: "network")
             is DeliveryFailure.Serialization -> RetryDecision.FailTerminal(
@@ -27,7 +25,9 @@ class TelemetryRetryDecider(
             )
             is DeliveryFailure.Http -> when (failure.code) {
                 400, 404, 409, 422 -> RetryDecision.FailTerminal("http ${failure.code}")
-                401, 403 -> RetryDecision.FailAuth("http ${failure.code}")
+                401, 403 -> if (attemptCount >= policy.maxAttempts)
+                    RetryDecision.FailTerminal("http " + failure.code)
+                else RetryDecision.FailAuth("http " + failure.code)
                 408, 425, 429 -> RetryDecision.Retry("http ${failure.code}")
                 in 500..599 -> RetryDecision.Retry("http ${failure.code}")
                 else -> RetryDecision.FailTerminal("http ${failure.code}")

@@ -200,6 +200,35 @@ interface TelemetryOutboxDao {
     @Query("SELECT COUNT(*) FROM telemetry_outbox")
     suspend fun countAll(): Int
 
+    @Query("""UPDATE telemetry_outbox SET status='retry_wait',
+        next_retry_at_epoch_ms=:now, updated_at_epoch_ms=:now
+        WHERE status='failed_terminal' AND last_error='max attempts reached'
+        AND (last_http_code IS NULL OR last_http_code IN (408,425,429)
+             OR last_http_code BETWEEN 500 AND 599)""")
+    suspend fun restoreTransientTerminalFailures(now: Long): Int
+
+    @Query("SELECT COUNT(*) FROM telemetry_outbox WHERE status IN ('pending','retry_wait','in_flight')")
+    suspend fun countAwaitingDelivery(): Int
+
+    @Query("""SELECT * FROM telemetry_outbox
+        WHERE session_id IN (:sessions) AND status='sent' AND server_status='accepted'
+        AND batch_id NOT LIKE 'crash_event_%' AND updated_at_epoch_ms <= :before
+        ORDER BY updated_at_epoch_ms,id LIMIT :limit""")
+    suspend fun ruAcceptedForReconciliation(sessions: List<String>, before: Long, limit: Int): List<TelemetryOutboxEntity>
+
+    @Query("""UPDATE telemetry_outbox SET server_status='ok',updated_at_epoch_ms=:now
+        WHERE id=:id AND status='sent' AND server_status='accepted'""")
+    suspend fun confirmRuForwarded(id: Long, now: Long): Int
+
+    @Query("""UPDATE telemetry_outbox SET updated_at_epoch_ms=:now
+        WHERE id=:id AND status='sent' AND server_status='accepted'""")
+    suspend fun deferRuReceiptCheck(id: Long, now: Long): Int
+
+    @Query("""UPDATE telemetry_outbox SET status='retry_wait',next_retry_at_epoch_ms=:now,
+        updated_at_epoch_ms=:now,attempt_count=CASE WHEN attempt_count<1 THEN 1 ELSE attempt_count END
+        WHERE id=:id AND status='sent' AND server_status='accepted'""")
+    suspend fun requeueUnconfirmedRu(id: Long, now: Long): Int
+
     // Terminal/auth failures are not confirmed deliveries.
     @Query("""
         SELECT COUNT(*) FROM telemetry_outbox

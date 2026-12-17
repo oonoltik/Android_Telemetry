@@ -31,6 +31,7 @@ class TelemetryDeliveryProcessor(
         Log.d("TelemetryDelivery", "runOnce(): start now=$now")
 
         repository.reclaimStaleInFlight(now - policy.inflightTimeoutMs)
+        repository.restoreTransientTerminalFailures()
 
         val pendingCount = repository.countReadyForDelivery(now)
         Log.d("TelemetryDelivery", "runOnce(): readyForDelivery=$pendingCount")
@@ -66,7 +67,7 @@ class TelemetryDeliveryProcessor(
         )
 
         if (items.isEmpty()) {
-            if (blockingPrioritySessionIds.isNotEmpty()) {
+            if (blockingPrioritySessionIds.isNotEmpty() || repository.countAwaitingDelivery() > 0) {
                 Log.d(
                     "TelemetryDelivery",
                     "runOnce(): blocking priority idle sessions=$blockingPrioritySessionIds -> schedule drain recheck"
@@ -86,7 +87,10 @@ class TelemetryDeliveryProcessor(
                 "runOnce(): sending id=${item.id} batchId=${item.batchId} attempt=${item.attemptCount}"
             )
 
-            when (val result = api.sendBatch(item.payloadJson)) {
+            // Retry only after asking the server whether the original batch
+            // was already committed. Fresh packets have no extra round trip.
+            val receipt = if (item.attemptCount > 0) api.findReceipt(item.payloadJson) else null
+            when (val result = receipt ?: api.sendBatch(item.payloadJson)) {
                 is TelemetryApiResult.Success -> {
                     repository.markDelivered(
                         id = item.id,
@@ -94,7 +98,7 @@ class TelemetryDeliveryProcessor(
                         duplicate = result.duplicate,
                     )
 
-                    onBatchDelivered(item.sessionId, result.route)
+                    if (item.deliveredAtEpochMs == null) onBatchDelivered(item.sessionId, result.route)
                     deliveredCount++
 
                     Log.d(

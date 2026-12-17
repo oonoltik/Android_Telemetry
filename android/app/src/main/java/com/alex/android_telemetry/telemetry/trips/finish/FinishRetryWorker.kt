@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
 import com.alex.android_telemetry.telemetry.delivery.TelemetryDeliveryGraph
 import com.alex.android_telemetry.telemetry.trips.finish.TripFinishReportBus
 
@@ -26,8 +27,16 @@ class FinishRetryWorker(
                 TripFinishReportBus.emit(report)
             }
 
+            if (graph.tripRepository.hasPendingFinishes()) {
+                if (graph.reconcileRuReceipts()) {
+                    com.alex.android_telemetry.telemetry.delivery.TelemetryDeliveryScheduler(applicationContext).scheduleImmediate()
+                }
+                if (FinishRetryScheduler.RECHECK_TAG in tags) return Result.retry()
+                FinishRetryScheduler(applicationContext).scheduleRecheck()
+            }
             Result.success()
         }.getOrElse {
+            if (it is CancellationException) throw it
             Log.e("TelemetryTrip", "FinishRetryWorker failed", it)
             Result.retry()
         }

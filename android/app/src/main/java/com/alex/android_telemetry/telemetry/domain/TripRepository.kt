@@ -38,6 +38,8 @@ class TripRepository(
         return tripFinishManager.finishTrip(command)
     }
 
+    fun hasPendingFinishes(): Boolean = tripFinishManager.hasPendingFinishes()
+
     suspend fun retryPendingFinishes(): List<TripReportDto> {
         return tripFinishManager.retryPendingFinishes()
     }

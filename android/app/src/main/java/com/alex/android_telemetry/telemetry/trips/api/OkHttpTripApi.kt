@@ -175,7 +175,6 @@ class OkHttpTripApi(
             "TelemetryTrip",
             "performFinishTrip(): sessionId=${pending.sessionId} retryCount=${pending.retryCount} queuedBecauseNoDeliveredBatches=${pending.queuedBecauseNoDeliveredBatches} route=$route"
         )
-        Log.d("TelemetryTrip", "performFinishTrip(): payload=${payloadString.take(1600)}")
 
         val request = Request.Builder()
             .url(route)

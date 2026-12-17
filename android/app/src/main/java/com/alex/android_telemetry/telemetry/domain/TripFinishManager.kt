@@ -19,6 +19,7 @@ import com.alex.android_telemetry.telemetry.trips.storage.PendingTripFinishGatew
 import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryStatsReader
 import com.alex.android_telemetry.telemetry.trips.storage.TripDeliveryDrainPriorityGateway
 import kotlinx.datetime.Clock
+import kotlinx.datetime.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -38,6 +39,9 @@ class TripFinishManager(
     private val finishRetryScheduler: FinishRetryGateway,
     private val pendingBatchesReader: PendingTelemetryBatchesReader? = null,
     private val deliveryDrainPriorityStore: TripDeliveryDrainPriorityGateway? = null,
+    private val retryDelayMillis: (Int) -> Long = { count ->
+        (5_000L shl (count - 1).coerceIn(0, 4)).coerceAtMost(60_000L)
+    },
 ) {
     // Each worker builds its own graph; the lock must be process-wide.
     private companion object {
@@ -64,9 +68,10 @@ class TripFinishManager(
         return report.sessionId == pending.sessionId &&
             report.deviceId == pending.deviceId && report.driverId == pending.driverId &&
             !report.clientEndedAt.isNullOrBlank() &&
+            runCatching { Instant.parse(report.clientEndedAt) == Instant.parse(pending.clientEndedAt) }.getOrDefault(false) &&
             report.batchesCount > 0 && (missing ?: 0) == 0 &&
             (expected == null || (expected > 0 && report.batchesCount >= expected &&
-                missing == 0 && maxSeq != null && maxSeq >= expected - 1))
+                missing == 0 && maxSeq != null && maxSeq >= expected))
     }
 
     suspend fun finishTrip(command: FinishCommand): TripFinishResult = finishMutex.withLock {
@@ -221,62 +226,22 @@ class TripFinishManager(
         }
     }
 
-    suspend fun retryPendingFinishes(): List<TripReportDto> = finishMutex.withLock {
-        retryPendingFinishesLocked()
+    fun hasPendingFinishes(): Boolean = pendingStore.getAll().isNotEmpty()
+
+    private fun retryDue(item: PendingTripFinishDto): Boolean {
+        if (item.retryCount <= 0) return true
+        val last = runCatching { Instant.parse(item.lastAttemptAt.orEmpty()).toEpochMilliseconds() }.getOrNull()
+            ?: return true
+        val age = Clock.System.now().toEpochMilliseconds() - last
+        return age < 0 || age >= retryDelayMillis(item.retryCount)
     }
 
-    private suspend fun retryPendingFinishesLocked(): List<TripReportDto> {
-        val items = pendingStore.getAll()
-        val reports = mutableListOf<TripReportDto>()
-
-        Log.d(
-            "TelemetryTrip",
-            "retryPendingFinishes(): foundPending=${items.size}"
-        )
-
-        for (item in items) {
-            val deliveredBatches = confirmedBatches(item.sessionId, item.expectedBatchesCount)
-            val undeliveredBatches =
-                pendingBatchesReader?.countUndeliveredForSession(item.sessionId) ?: 0
-
-            Log.d(
-                "TelemetryTrip",
-                "retryPendingFinishes(): inspecting sessionId=${item.sessionId} deliveredBatches=$deliveredBatches queuedBecauseNoDeliveredBatches=${item.queuedBecauseNoDeliveredBatches} retryCount=${item.retryCount}"
-            )
-
-            if (!canFinish(item.expectedBatchesCount, deliveredBatches, undeliveredBatches)) {
-                Log.d(
-                    "TelemetryTrip",
-                    "retryPendingFinishes(): skipped sessionId=${item.sessionId} deliveredBatches=$deliveredBatches queuedBecauseNoDeliveredBatches=${item.queuedBecauseNoDeliveredBatches} retryCount=${item.retryCount}"
-                )
-                continue
-            }
-
-            runCatching {
-                performFinishTrip(
-                    pending = item.copy(queuedBecauseNoDeliveredBatches = false),
-                    attempt = item.retryCount + 1,
-                    storePendingOnFailure = true,
-                )
-            }.onSuccess { report ->
-                reports += report
-            }.onFailure {
-                if (it is CancellationException) throw it
-                pendingStore.markAttempt(
-                    sessionId = item.sessionId,
-                    attemptedAt = Clock.System.now().toString(),
-                    errorMessage = it.message,
-                )
-
-                Log.e(
-                    "TelemetryTrip",
-                    "retryPendingFinishes(): retry failed sessionId=${item.sessionId} deliveredBatches=$deliveredBatches retryCount=${item.retryCount + 1} error=${it.message}",
-                    it
-                )
-            }
+    // One lock per trip rather than for the entire backlog.
+    suspend fun retryPendingFinishes(): List<TripReportDto> {
+        val ids = finishMutex.withLock { pendingStore.getAll().sortedByDescending { it.createdAt }.map { it.sessionId } }
+        return ids.mapNotNull { id ->
+            finishMutex.withLock { retryPendingFinishForSessionLocked(id) }
         }
-
-        return reports
     }
 
     suspend fun retryPendingFinishForSession(sessionId: String): TripReportDto? = finishMutex.withLock {
@@ -294,6 +259,7 @@ class TripFinishManager(
             return null
         }
 
+        if (!retryDue(item)) return null
         val deliveredBatches = confirmedBatches(sessionId, item.expectedBatchesCount)
         val undeliveredBatches =
             pendingBatchesReader?.countUndeliveredForSession(sessionId) ?: 0
@@ -319,12 +285,6 @@ class TripFinishManager(
             )
         }.onFailure {
             if (it is CancellationException) throw it
-            pendingStore.markAttempt(
-                sessionId = item.sessionId,
-                attemptedAt = Clock.System.now().toString(),
-                errorMessage = it.message,
-            )
-
             Log.e(
                 "TelemetryTrip",
                 "retryPendingFinishForSession(): retry failed sessionId=${item.sessionId} deliveredBatches=$deliveredBatches retryCount=${item.retryCount + 1} error=${it.message}",

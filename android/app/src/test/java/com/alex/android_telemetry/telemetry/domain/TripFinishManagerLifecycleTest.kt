@@ -334,6 +334,7 @@ class TripFinishManagerLifecycleTest {
             pendingStore = store,
             deliveryStatsStore = stats,
             finishRetryScheduler = scheduler,
+            retryDelayMillis = { 0L },
             pendingBatchesReader = object : PendingTelemetryBatchesReader {
                 override suspend fun countUndeliveredForSession(sessionId: String): Int = outstanding
                 override suspend fun countConfirmedRegularForSession(sessionId: String): Int = confirmed
